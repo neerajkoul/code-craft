@@ -51,7 +51,6 @@ Worked example — endpoint accepting a user-uploaded CSV inserted into a DB. In
 
 ### Network
 
-- **TLS everywhere, including internal.** "Inside the VPC" is not a reason. The cluster has guests; the network has snoopers.
 - **Verify certificates.** No `verify=False` (httpx/requests), no `InsecureSkipVerify: true` (Go). A legitimate skip (self-signed dev) goes behind a flag, loudly.
 - **Pin certificates** for high-stakes upstreams when feasible.
 
@@ -98,6 +97,6 @@ In a dependency: (1) upgrade if a fix exists — test, deploy; (2) no fix → mi
 - [ ] Authentication on every request; authorization re-checked on every authorized action.
 - [ ] All output to HTML/JSON/XML escaped by the templating library.
 - [ ] Cryptographic comparisons constant-time.
-- [ ] TLS on every network call; certificates verified.
+- [ ] Certificates verified on every external call.
 - [ ] Dependency scanner passes with no high-or-critical findings.
 - [ ] Pre-commit secret-detection hook installed.

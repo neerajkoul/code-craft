@@ -37,7 +37,7 @@ Both solve atomicity between DB and broker. CDC is preferred when the DB support
 
 **When CDC fits:**
 - DB you control (Postgres ≥ 10, MySQL with binlog, MongoDB replica set, SQL Server with CDC enabled).
-- Operations infra you can run (Kafka Connect cluster, or hosted: Confluent, Aiven, Striim, AWS DMS).
+- Operations infra you can run (Kafka Connect cluster, or a managed equivalent).
 - Events derived from row state (`order.placed` ≈ "order row inserted"). Pure side-effect events that aren't row-shaped need shaping.
 
 **When outbox still wins:**

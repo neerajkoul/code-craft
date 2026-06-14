@@ -54,7 +54,7 @@ Targeting strategies:
 - **Random by hash of user_id.** Default; uniform sampling.
 - **Internal employees first** (0% public; 100% staff). Catches obvious bugs before any customer sees them.
 - **Canary tenants.** A handful of low-risk customers opt-in to early features.
-- **By region / by version.** Roll out in `us-east-1` first; bake; expand.
+- **By region / by version.** Roll out in one region first; bake; expand.
 - **Sticky targeting.** A user who's in the variant stays in it (don't flip mid-session).
 
 Anti-pattern: jumping from 5% → 100%. The whole point of the ladder is to bound blast radius — skipping rungs collapses it.

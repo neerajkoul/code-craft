@@ -5,6 +5,38 @@ based on [Keep a Changelog](https://keepachangelog.com/), and the project
 follows semantic-ish versioning for a prompt artifact (major = behavior change,
 minor = added content, patch = fixes/wording).
 
+## [2.3.0] — 2026-06-14
+
+### Removed
+
+- **`references/observability.md`** — SLO/SLI math, multi-window burn-rate
+  alerts, dashboard layout. Ops-process content, not code-writing material.
+  Code-relevant bits (RED metrics, cardinality discipline, trace propagation)
+  retained inline in `SKILL.md`'s production-readiness cheatsheet.
+- **`references/incident-response.md`** — IC/Ops/Comms roles, SEV matrix,
+  blameless postmortem template. Pure operational process; orthogonal to
+  writing or reviewing code.
+
+### Changed
+
+- **Scrubbed platform-specific mentions** for portability across deployment
+  targets:
+  - `feature-flags.md`: "Roll out in `us-east-1` first" → region-agnostic.
+  - `distributed.md`: "AWS DMS" reference dropped; CDC discussion stays
+    generic.
+  - `security.md`: removed the "TLS everywhere, including internal" bullet
+    and checklist line — transport choice is environment-specific and
+    out of scope for this skill.
+- **`SKILL.md` compressed** from 619 → 425 lines (~31%). Removed sections
+  that merely restated reference content (*Distributed & async*,
+  *Concurrency*, *Backwards compatibility*, *Performance*, *Security*,
+  *Production readiness* full bodies). Replaced with a single *Discipline
+  cheatsheet* that points at the references. Prose tightened throughout —
+  fragments, dropped articles, terser bullets. Load-bearing content kept:
+  mode detection, five dimensions + scan, mechanical scan, shape catalog,
+  subtle-bug deep pass, CPU/memory budget, review style, verification
+  gates.
+
 ## [2.2.0] — 2026-06-13
 
 ### Added
