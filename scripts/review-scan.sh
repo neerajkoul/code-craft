@@ -88,6 +88,9 @@ py    assert-non-test                  `assert` in non-test code — disabled un
 py    print-non-test                   `print()` outside CLI / scripts — should be structured logger.
 py    time.sleep-non-test              `time.sleep` / `asyncio.sleep` in non-test code — usually a missing signal.
 py    os.environ.get                   `os.environ.get` outside config — config drift / perf smell.
+py    crypto-compare-eq                `secret/token/signature/hmac == …` — timing attack. Use `hmac.compare_digest`.
+py    dynamic-getattr                  `getattr(obj, name)` with non-literal name (no default) — usually wants a dict lookup.
+py    untyped-body-handler             FastAPI/Flask handler with `body: dict` / `payload: Any` — no Pydantic schema at the boundary.
 
 ts    explicit-any                     `: any` / `as any` — type-system bypass.
 ts    as-cast                          `as <T>` (excluding `as const` / `as unknown`).
@@ -105,6 +108,10 @@ ts    banned-type                      `Function` / `Object` parameter or proper
 ts    axios-import                     `import … from "axios"` — has no default timeout; prefer `undici`/`fetch` + signal.
 ts    process.env-non-config           `process.env.X` outside `config/` — config drift.
 ts    todo-no-issue                    New `// TODO` without an issue ref.
+ts    catch-any                        `catch (e: any)` — TS 5+ defaults to `unknown`; explicit `any` defeats it.
+ts    crypto-compare-eq                `token/secret/signature === …` — timing attack. Use `crypto.timingSafeEqual`.
+ts    XMLHttpRequest                   `new XMLHttpRequest()` — legacy; use `fetch` + AbortSignal.
+ts    localStorage-secret              Token / secret / password / JWT in `localStorage` / `sessionStorage` — XSS exfiltration vector.
 
 go    ignored-err                      `_ = fn(...)` on a returned error.
 go    http.DefaultClient               No timeout. Use a configured client.
@@ -119,6 +126,10 @@ go    time.Sleep-non-test              `time.Sleep` in non-test code — usually
 go    empty-interface                  `interface{}` parameter / field — use `any` (Go 1.18+) or a real interface.
 go    recover-bare                     `recover()` without re-panic / logged-and-rethrown.
 go    todo-no-issue                    New `// TODO` without an issue ref.
+go    context.Background-non-entry     `context.Background()` outside main/test — should propagate request ctx.
+go    crypto-compare-eq                `Token/Secret/Signature/HMAC == …` — timing attack. Use `hmac.Equal` / `subtle.ConstantTimeCompare`.
+go    os.Setenv-in-test                `os.Setenv` in *_test.go — race risk with parallel tests; use `t.Setenv` (Go 1.17+).
+go    time.Now-in-test                 `time.Now()` in *_test.go — non-deterministic; inject a clock.
 
 (Manual-only Go checks — too noisy for a one-line regex; flag during the prose pass.)
 go    defer-in-loop                    `defer` inside a `for` loop — fd / handle pileup. Use `go vet -vettool=loopvar` or wrap loop body in a closure.
@@ -224,6 +235,19 @@ if [ -n "$PY_FILES" ]; then
   scan py "f-string-into-shell"    "$PY_FILES" 'subprocess\.(run|Popen|check_output|check_call)\(\s*\[?\s*f["\x27]'
   scan py "todo-no-issue"          "$PY_FILES" '(#|//)\s*TODO(\s|:|$)' '(#[0-9]+|GH-[0-9]+|[A-Z]+-[0-9]+)'
   scan py "**kwargs-passthrough"   "$PY_FILES" 'def\s+\w+\([^)]*\*\*kwargs[^)]*\):\s*$'
+  # Token/secret/hash equality compare — timing attack. Heuristic: `==` or `!=`
+  # near a variable name that ends in `token`/`secret`/`signature`/`hmac`/
+  # `api_key`/`auth`/`hash`/`digest`. Use `hmac.compare_digest` instead.
+  scan py "crypto-compare-eq"      "$PY_FILES" '\b\w*(token|secret|signature|hmac|api_key|digest|auth_hash)\w*\s*(==|!=)\s*'
+  # Dynamic `getattr(obj, name)` where name is not a string literal — usually
+  # wants a `dict` lookup or `match`. Whitelist common safe defaults (str
+  # second arg + a default).
+  scan py "dynamic-getattr"        "$PY_FILES" '\bgetattr\(\s*\w+\s*,\s*[a-z_][a-zA-Z0-9_]*\s*[,)]' 'getattr\(\s*\w+\s*,\s*[a-z_][a-zA-Z0-9_]*\s*,\s*["\x27]'
+  # FastAPI / Starlette / Flask route handler taking an untyped dict body — no
+  # Pydantic / Marshmallow schema at the boundary. Heuristic: `def NAME(...)
+  # body|payload|data|req: dict[...]` in a file that imports from `fastapi`/
+  # `starlette`/`flask`.
+  scan py "untyped-body-handler"   "$PY_FILES" 'def\s+\w+\([^)]*\b(body|payload|data|req|request_body)\s*:\s*(dict|Dict|Any|object)\b'
 fi
 
 if [ -n "$PY_NON_TEST" ]; then
@@ -255,6 +279,15 @@ if [ -n "$TS_FILES" ]; then
   scan ts "banned-type"              "$TS_FILES" ':\s*(Function|Object)\b'
   scan ts "axios-import"             "$TS_FILES" '^\s*(import|const|let|var)\s.*\baxios\b'
   scan ts "todo-no-issue"            "$TS_FILES" '//\s*TODO' '(#[0-9]+|GH-[0-9]+|[A-Z]+-[0-9]+)'
+  # `catch (e: any)` — TS 5+ defaults to `unknown`; explicit `any` defeats it.
+  scan ts "catch-any"                "$TS_FILES" 'catch\s*\(\s*[a-zA-Z_$]\w*\s*:\s*any\b'
+  # Token/secret/signature equality — timing attack.
+  scan ts "crypto-compare-eq"        "$TS_FILES" '\b\w*(token|secret|signature|hmac|apiKey|digest)\w*\s*(===|!==|==|!=)\s*'
+  # Legacy XMLHttpRequest — usually a port-forgotten module.
+  scan ts "XMLHttpRequest"           "$TS_FILES" '\bnew\s+XMLHttpRequest\b'
+  # Secrets stashed in localStorage / sessionStorage — readable by any script on
+  # the origin (XSS exfiltration vector). Use httpOnly cookies.
+  scan ts "localStorage-secret"      "$TS_FILES" '(localStorage|sessionStorage)\.(setItem|set)\(\s*["\x27]?[^"\x27]*(token|secret|password|apiKey|jwt)'
 fi
 
 if [ -n "$TS_NON_TEST" ]; then
@@ -295,6 +328,21 @@ if [ -n "$GO_NON_TEST" ]; then
   scan go "panic-non-test"          "$GO_NON_TEST" '^\s*panic\('
   scan go "time.Sleep-non-test"     "$GO_NON_TEST" '\btime\.Sleep\('
   scan go "recover-bare"            "$GO_NON_TEST" '\brecover\(\)' 'panic\(|log\.|logger\.'
+  # context.Background() in non-main, non-test code — should propagate request
+  # context. Whitelist `main.go` (legit) and tests above.
+  scan go "context.Background-non-entry" "$GO_NON_TEST" '\bcontext\.Background\(\)' '^cmd/.*main\.go|/main\.go'
+  # crypto/hmac compare via == — timing attack. Use `hmac.Equal` or
+  # `subtle.ConstantTimeCompare`.
+  scan go "crypto-compare-eq"       "$GO_NON_TEST" '\b\w*(Token|Secret|Signature|HMAC|APIKey|Digest)\w*\s*(==|!=)\s*'
+fi
+
+# Go test-file races / non-determinism.
+GO_TEST_FILES=$(echo "$GO_FILES" | grep '_test\.go$' || true)
+if [ -n "$GO_TEST_FILES" ]; then
+  # os.Setenv in tests races with parallel tests — use t.Setenv (Go 1.17+).
+  scan go "os.Setenv-in-test"       "$GO_TEST_FILES" '\bos\.Setenv\('
+  # time.Now in tests — non-deterministic; inject a clock.
+  scan go "time.Now-in-test"        "$GO_TEST_FILES" '\btime\.Now\(\)'
 fi
 
 # ---------------------------------------------------------------------------
