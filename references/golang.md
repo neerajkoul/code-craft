@@ -134,13 +134,13 @@ Config: parsed once at startup into a typed struct. `caarlos0/env` or `kelseyhig
 
 ```go
 type Settings struct {
-    DatabaseURL string `env:"CLAW_DATABASE_URL,required"`
-    RedisURL    string `env:"CLAW_REDIS_URL,required"`
-    // unset clears env after parse — keeps the secret out of /proc/self/environ.
-    APIKey string `env:"CLAW_API_KEY,required,unset"`
-    HTTPTimeout      time.Duration `env:"CLAW_HTTP_TIMEOUT"       envDefault:"5s"`
-    DBPoolMaxOpen    int           `env:"CLAW_DB_POOL_MAX_OPEN"   envDefault:"25" validate:"gte=1,lte=200"`
-    MaxRetryAttempts int           `env:"CLAW_MAX_RETRY_ATTEMPTS" envDefault:"3"  validate:"gte=1,lte=10"`
+    DatabaseURL string `env:"APP_DATABASE_URL,required"`
+    RedisURL    string `env:"APP_REDIS_URL,required"`
+    // unset clears the variable after parsing, so child processes do not inherit it.
+    APIKey string `env:"APP_API_KEY,required,unset"`
+    HTTPTimeout      time.Duration `env:"APP_HTTP_TIMEOUT"       envDefault:"5s"`
+    DBPoolMaxOpen    int           `env:"APP_DB_POOL_MAX_OPEN"   envDefault:"25" validate:"gte=1,lte=200"`
+    MaxRetryAttempts int           `env:"APP_MAX_RETRY_ATTEMPTS" envDefault:"3"  validate:"gte=1,lte=10"`
 }
 // Load() wraps env.Parse + validate.Struct in sync.Once; returns cached pointer + loadErr.
 ```
@@ -148,18 +148,21 @@ type Settings struct {
 Discipline:
 
 - **One `Settings` struct per process** — a second is config drift; namespace via embedding instead.
-- **Service prefix (`CLAW_`) on every env var** — otherwise a sibling's `DATABASE_URL` leaks in.
-- **`required` fails boot loudly; `unset` keeps secrets out of `/proc/self/environ`** and inherited children.
+- **Service prefix (`APP_`) on every env var** — otherwise a sibling's `DATABASE_URL` leaks in.
+- **`required` fails boot loudly; `unset` keeps secrets out of child processes.** It does not scrub `/proc/self/environ`, which holds the original environment; mount secrets as files if that matters.
 - **Validate the parsed struct at boot** — a CI bug setting `DB_POOL_MAX_OPEN=-1` should fail boot, not the first DB call.
 - **`sync.Once` accessor** — parse once, load-failure visible exactly once.
-- **No `os.Getenv` outside the config package** — positive form of the SKILL.md fingerprint.
+- **No `os.Getenv` outside the config package**, so that settings are typed, validated and read once.
 - Multi-source (env + YAML + flags): `spf13/viper`, at the cost of opaque precedence — only when actually needed.
 
 ## Connection pools
 
 ```go
 // Postgres (pgx)
-poolConfig, _ := pgxpool.ParseConfig(cfg.DatabaseURL)
+poolConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+if err != nil {
+    return fmt.Errorf("parse database url: %w", err)
+}
 poolConfig.MaxConns = DefaultDBPoolMaxOpenConns
 poolConfig.MinConns = DefaultDBPoolMinOpenConns
 poolConfig.MaxConnLifetime = DefaultDBConnMaxLifetime
@@ -184,10 +187,10 @@ redisClient := redis.NewClient(&redis.Options{
 
 ## Memory and allocation
 
-- **`sync.Pool`** for high-frequency ephemerals — buffers, encoders, large per-call structs. `Get`, `defer { Reset(); Put() }`.
+- **`sync.Pool`** for high-frequency ephemerals — buffers, encoders, large per-call structs. `Get`, `defer { Reset(); Put() }`. Never keep a reference after `Put`, and do not return unusually large buffers.
 - **Pre-size slices and maps:** `make([]T, 0, n)`, `make(map[K]V, n)` — skips grow-and-rehash.
 - **`strings.Builder`** for concatenation in loops; `s += part` allocates each time. `bytes.Buffer.Reset()` over a fresh buffer.
-- **No reflection on hot paths.** `encoding/json` reflection is fine for control planes; data planes use code-generated marshalers (`easyjson`, `jsoniter`, `sonic`) — pays for itself at >10k req/s.
+- **No reflection on hot paths.** `encoding/json` reflection is fine for control planes; data planes use code-generated marshalers (`easyjson`, `jsoniter`, `sonic`) — when a profile shows encoding is significant.
 - **Large structs by pointer, small by value** — copy is the cost, not indirection.
 - **Slice retention bug:** a slice over a 100 MB buffer keeps it all alive. Copy out: `out := append([]byte(nil), src[:10]...)`.
 
@@ -195,7 +198,7 @@ redisClient := redis.NewClient(&redis.Options{
 
 - **`go build -gcflags="-m"`** prints escape decisions. A `&Local{}` that escapes is one heap allocation per call; returned by value it stays on the stack. Audit and reshape hot paths.
 - **`pprof` heap profile** (`/debug/pprof/heap`, `-test.memprofile`) attributes allocations to call sites — focus on the top of the flamegraph.
-- **`GOMEMLIMIT`** (Go 1.19+): soft ceiling at ~90% of the container limit so the GC ramps before the OOM killer fires. Without it Go assumes the host is yours.
+- **`GOMEMLIMIT`** (Go 1.19+): soft ceiling at ~90% of the container limit so the GC ramps before the OOM killer fires. Without it the collector does not know about the container limit. It is a soft limit: if live data exceeds it, the process spends its time collecting. Before Go 1.25, `GOMAXPROCS` also ignored container CPU quotas; set it explicitly there.
 
 Arena non-release (Python's problem) doesn't apply — the Go runtime returns pages to the OS — but unbounded growth keyed on user input is just as fatal: every cache and map needs a size cap or TTL.
 
@@ -207,9 +210,9 @@ Arena non-release (Python's problem) doesn't apply — the Go runtime returns pa
 
   ```go
   g, ctx := errgroup.WithContext(ctx)
+  g.SetLimit(maxConcurrentItems)  // always bound fanout over input
   for _, item := range items {
-      item := item
-      g.Go(func() error { return processItem(ctx, item) })
+      g.Go(func() error { return processItem(ctx, item) })  // Go < 1.22: item := item first
   }
   if err := g.Wait(); err != nil { return fmt.Errorf("process items: %w", err) }
   ```
@@ -281,7 +284,7 @@ func FetchUser(ctx context.Context, id string, includeDeleted bool) (User, error
 Why, not what. One sentence per `//`, period when more than a clause.
 
 - **`// nolint:rule // reason`** — bare `//nolint` is a smell; `nolintlint` enforces.
-- **`// TODO(@author, YYYY-MM-DD): description`** — bare TODO rots.
+- **`// TODO(ISSUE-123): description`** — a bare TODO rots.
 - **No commented-out code in committed files.**
 
 ## Tooling — gofmt / golangci-lint / govulncheck
@@ -313,4 +316,4 @@ Why, not what. One sentence per `//`, period when more than a clause.
 
 - **`govulncheck ./...`** in CI — checks whether your code actually reaches the vulnerable function; low false-positive rate.
 
-`scripts/lint.sh` runs gofmt check, goimports check, golangci-lint; non-zero on any failure.
+Prefer the repository's own commands. `scripts/lint.sh` is a fallback that runs gofmt, goimports and golangci-lint.

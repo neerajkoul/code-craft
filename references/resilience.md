@@ -2,16 +2,18 @@
 
 Open when designing or modifying code that talks to an external dependency: database, cache, queue, HTTP service, third-party API. Concrete code in `python.md` / `golang.md`.
 
-## The four non-negotiables
+## The four protections
 
-Every external dependency call must have:
+Timeouts, bounded concurrency and a deliberate retry decision (including "none") are required for every external call. Add a breaker where a slow dependency could tie up your capacity; it adds little to a single critical database that everything needs anyway.
+
+A well-protected dependency has:
 
 1. A **connection pool** sized for expected concurrency.
 2. A **timeout** — both connect and read/write.
 3. A **circuit breaker** — fail fast when the dependency is unhealthy.
 4. A **retry policy with bounded backoff** — for genuinely transient failures, hard-capped.
 
-Missing any is a production incident waiting. Add at design time; retrofitting is harder than it sounds.
+Decide these at design time; retrofitting is harder than it sounds.
 
 ## Connection pools
 
@@ -19,7 +21,7 @@ Without a pool, every request pays a TCP (+TLS) handshake — typically 30–300
 
 Sizing:
 
-- **DB pool size = expected concurrent in-flight queries**, not QPS. Concurrency = QPS × avg query latency. 1000 QPS × 5ms queries = concurrency 5 → pool 10–20. 100 QPS × 500ms = concurrency 50 → much bigger pool.
+- **DB pool size = expected concurrent in-flight queries**, not QPS. Concurrency = QPS × avg query latency. 1000 QPS × 5ms queries = concurrency 5 → pool 10–20. 100 QPS × 500ms = concurrency 50 → first ask why the query takes 500ms. Then check the total: pool size × instances must fit the database's connection limit (`data-access.md`).
 - **HTTP client pool ≥ expected concurrent in-flight requests.** Too small serializes; too large wastes memory and may overwhelm the upstream.
 - **Redis / cache pool: small.** Submillisecond calls → low concurrency even at high QPS. 10–50.
 
@@ -33,6 +35,8 @@ Two needed:
 - **Read/write (operation) timeout** — tuned per call. Health-check ping 100ms; heavy report query 30s. No universal value.
 
 A request without a timeout is a goroutine/task held forever; one stuck downstream parks every worker and takes the service down.
+
+**Deadlines beat independent timeouts.** Give the whole operation one deadline and pass down the time remaining. A 5s call with three attempts inside a request the caller abandons after 3s is wasted work. Per-read timeouts do not bound the total either: a server sending one byte at a time never trips them.
 
 Python: timeouts on the client (`httpx.Timeout`, `asyncpg.create_pool(command_timeout=...)`). Go: on the `Context` (`context.WithTimeout`) AND the client `Transport` — client-level cap as backstop, per-call context for tuning.
 
@@ -54,14 +58,21 @@ Tuning:
 
 Python: `purgatory`, `circuitbreaker`, or roll your own. Go: `sony/gobreaker`. The breaker wraps the call site, not the transport.
 
+## Check the outcome
+
+Many HTTP clients do not raise on 4xx or 5xx. An ignored response means a failed charge is recorded as a success. Check the status (`raise_for_status()`, `response.ok`, `resp.StatusCode`) and validate the body before acting on it, above all before committing local state that assumes the call worked.
+
 ## Retry policies
 
 Retry *transient* failures only (network blips, brief restarts, transient deadlocks) — never *permanent* ones (bad request, auth failure, `400` on malformed input). **A retry on a `400` is a bug.**
 
 When retrying:
 
-- **Exponential backoff with jitter.** Doubling delay (50/100/200/400ms…) ± ~50% random jitter so callers don't synchronize.
-- **Hard cap on attempts.** Three is usually enough. Five is a lot. Ten is almost always wrong.
+- **Exponential backoff with jitter.** Doubling delay with a cap, and a random wait between zero and that delay ("full jitter"), so callers don't synchronize.
+- **Hard cap on attempts.** On a user-facing path, two or three in total. Background work can retry for longer with growing delays.
+- **Retry at one layer.** Three layers of three attempts send 27 requests to the bottom. SDKs often retry by default; find out, and count it.
+- **Retry budget.** Cap retries to a fraction of traffic (around 10%), so that an outage does not multiply load.
+- **Honour `Retry-After`** on 429 and 503.
 - **Hard cap on total wall-clock.** A 1-second-SLA request can't afford five exponential retries.
 - **Idempotency awareness.** Retries are safe only if the operation is idempotent. POST without an idempotency key cannot be retried after an unknown-state failure — it might have succeeded; retrying duplicates.
 
@@ -69,7 +80,7 @@ Layer the breaker **outside** the retry: retry handles blips; when blips become 
 
 ## Lazy startup, no startup health checks
 
-The most important pattern, the most often violated. **Do not block startup on dependency health** — no blocking Postgres connect, Redis ping, or NATS subscribe at boot.
+**Do not block startup on dependency health** — no blocking Postgres connect, Redis ping, or NATS subscribe at boot.
 
 Why:
 
@@ -82,6 +93,12 @@ What the app should do: **start** — bind the socket, become Ready, accept requ
 
 Kubernetes probes: probe the *application*, not the dependencies. A liveness probe returning 200 if the process responds is correct; one that pings the database conflates "pod broken" with "database broken" and the cluster restarts healthy pods over an upstream problem.
 
+This is about dependency *availability*. Configuration is different: a missing setting or malformed URL should stop the process at once with a clear message (`operability.md`).
+
+## Bulkheads
+
+Isolate capacity so that one failure cannot use all of it: separate pools or concurrency limits per dependency, and separate workers for interactive and batch traffic. Without this, one slow optional dependency occupies every worker, and endpoints that never call it fail too.
+
 ## Graceful degradation
 
 A dependency down doesn't always mean "500 to the user":
@@ -90,7 +107,7 @@ A dependency down doesn't always mean "500 to the user":
 - **Recommendation service down:** generic non-personalized list, not an error.
 - **Analytics write fails:** local buffer or dead-letter queue; never block the user-facing request on an analytics write.
 
-Degradation is a product decision as much as engineering — have the conversation up-front about what each path looks like when the world is on fire.
+Degradation is a product decision as much as an engineering one; agree on it in advance. Test the fallback regularly and emit a metric when it runs. Never fall back to something less safe: if authorization is unavailable, deny.
 
 ## The shape of a resilient call
 

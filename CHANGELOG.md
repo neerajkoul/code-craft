@@ -5,6 +5,52 @@ based on [Keep a Changelog](https://keepachangelog.com/), and the project
 follows semantic-ish versioning for a prompt artifact (major = behavior change,
 minor = added content, patch = fixes/wording).
 
+## [3.0.0] — 2026-12-26
+
+Model-neutral rewrite, building on the unreleased "scale first" variant.
+
+### Changed
+
+- **`SKILL.md` rewritten** (about 7,000 → 3,000 tokens). It adapts to what a
+  model can do (context size, file access, command execution) and to the risk of
+  the change. References load on demand; none are mandatory for every task.
+- Nine review lenses replace the five dimensions: correctness, security, CPU,
+  memory, concurrency, data access, scale and resilience, modularity, operability.
+- `security.md` and `review-protocol.md` rewritten. New: object-level
+  authorization, tenancy, SSRF, language-model applications, disproving findings.
+- `lint.sh` only checks by default (`--fix` to modify), supports TypeScript, and
+  lists tools that were not run. `test.sh` supports TypeScript and no longer
+  imposes an 80% coverage floor by default.
+- `review-scan.sh` rewritten: reports added lines only, covers SQL, and includes
+  uncommitted work.
+
+### Added
+
+- References: `correctness`, `memory`, `cpu`, `scalability`, `queues`,
+  `workflows`, `modularity`, `operability`. Also `data-access`, `system-design`
+  and `review-protocol` from the "scale first" variant.
+- `review-scan.sh` patterns carried over from the previous scanner: `dynamic-getattr`,
+  `untyped-body`, `xml-http-request`, `time-now-in-test`.
+- `assets/core.md` for models without file access, `scripts/install.sh`,
+  `scripts/validate.py`.
+
+### Fixed
+
+- `migrations.md`: the backfill example ran as one transaction and stopped at the
+  first gap in ids. Added lock timeouts. Corrected `NOT NULL` behaviour.
+- `distributed.md`: the fencing check rejected the lock holder's own second write.
+- `typescript.md`: the config example rejected every real environment, and
+  `push(...large)` was recommended although it can throw.
+- `python.md`: corrected claims about `extra="forbid"`, arenas, closures and `__del__`.
+- `golang.md`: corrected the `/proc/self/environ` claim; stopped ignoring an error
+  in the pool example.
+- `concurrency.md`: corrected context variable and concurrent map behaviour; fanout
+  examples no longer create one task per item.
+- `performance.md`: corrected the fanout tail-latency figure.
+- `feature-flags.md`: resolved contradictory defaults for kill switches.
+- `review-scan.sh` reported success when the base revision did not exist, and
+  treated `test_*.py` as production code.
+
 ## [2.3.0] — 2026-06-14
 
 ### Removed

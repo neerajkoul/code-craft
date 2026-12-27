@@ -1,360 +1,318 @@
 #!/usr/bin/env bash
-# review-scan.sh — mechanical anti-pattern grep across changed files.
+#
+# review-scan.sh: find lines worth a second look in a change.
 #
 # Usage:
-#   scripts/review-scan.sh                   # diff vs origin/main
-#   scripts/review-scan.sh main              # diff vs <branch>
-#   scripts/review-scan.sh main HEAD~5       # diff between two refs
-#   scripts/review-scan.sh --staged          # scan staged changes
-#   scripts/review-scan.sh --paths 'foo/**'  # scan specific paths
-#   scripts/review-scan.sh --list-patterns   # print every pattern + description
+#   review-scan.sh                    lines added since the merge base with the main
+#                                     branch, including uncommitted and untracked files
+#   review-scan.sh BASE               same, against BASE
+#   review-scan.sh BASE HEAD          lines added between two commits
+#   review-scan.sh --staged           staged lines only
+#   review-scan.sh --paths GLOB...    every line of the matching tracked files
+#   review-scan.sh --whole-files      with any diff mode: scan changed files completely
+#   review-scan.sh --list-patterns    print every pattern and what it looks for
 #
-# The script runs every applicable language pass on the changed files and
-# prints each hit as `LANG | PATTERN | file:line: matched_text`.
-# Exit status: 0 if zero hits, 1 if any hit (so CI can gate; review is the
-# author triaging the list, not making it green).
+# Output: LANG | PATTERN | file:line:text
+# Exit:   0 no hits, 1 hits, 2 the scan could not run.
 #
-# This is the operationalised version of code-craft SKILL.md > Review
-# checklist > Fast pass > Mechanical scan. Read that section first to
-# understand which hits are real findings vs intentional + justified.
+# Hits are leads, not findings. A clean scan does not mean the code is correct.
+# Works with bash 3.2 and with BSD or GNU grep.
 
 set -uo pipefail
 
-# ---------------------------------------------------------------------------
-# CLI parse
-# ---------------------------------------------------------------------------
+die() { echo "review-scan: $*" >&2; exit 2; }
 
-STAGED=0
-LIST_PATTERNS=0
-BASE_REF="origin/main"
-HEAD_REF="HEAD"
-EXPLICIT_PATHS=""
-BASE_OVERRIDE=""
+MODE=diff
+WHOLE_FILES=0
+LIST=0
+BASE=""
+HEAD_REF=""
+PATHS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --staged)
-      STAGED=1
-      shift
-      ;;
+    --staged) MODE=staged; shift ;;
+    --whole-files) WHOLE_FILES=1; shift ;;
+    --list-patterns) LIST=1; shift ;;
     --paths)
-      EXPLICIT_PATHS="$2"
-      shift 2
+      MODE=paths; shift
+      while [ $# -gt 0 ]; do PATHS+=("$1"); shift; done
+      [ ${#PATHS[@]} -gt 0 ] || die "--paths needs at least one path"
       ;;
-    --list-patterns)
-      LIST_PATTERNS=1
-      shift
-      ;;
-    -h|--help)
-      sed -n '2,20p' "$0"
-      exit 0
-      ;;
+    -h|--help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option: $1" ;;
     *)
-      if [ -z "$BASE_OVERRIDE" ]; then
-        BASE_REF="$1"
-        BASE_OVERRIDE=1
-      else
-        HEAD_REF="$1"
+      if [ -z "$BASE" ]; then BASE="$1"
+      elif [ -z "$HEAD_REF" ]; then HEAD_REF="$1"
+      else die "too many arguments: $1"
       fi
-      shift
-      ;;
+      shift ;;
   esac
 done
 
+TMP=""
+cleanup() { [ -n "$TMP" ] && rm -rf "$TMP"; }
+trap cleanup EXIT
+
+HITS=0
+FILE_COUNT=0
+
 # ---------------------------------------------------------------------------
-# Pattern table (tag, description) — used by --list-patterns and the scans
-# below. Keep this synchronised with the scan() calls.
+# Collect files and added lines
 # ---------------------------------------------------------------------------
 
-print_pattern_table() {
-  cat <<'TABLE'
-LANG  TAG                              WHAT IT CATCHES
-----  ------------------------------   --------------------------------------------------
-py    except-pass                      `except: pass` / `except Exception: pass` — silenced failure.
-py    except-baseexception             `except BaseException` — catches KeyboardInterrupt / SystemExit.
-py    noqa-no-reason                   `# noqa` / `# type: ignore` with no rule code or word-reason.
-py    inline-import                    `import` / `from … import` inside a function body. Cycle / optional-dep / cost only.
-py    mutable-default-arg              `def f(x=[])` / `def f(x={})` — mutable default shared across calls.
-py    ==None/True/False                `== None|True|False` — use `is`.
-py    range(len(...))                  Use `enumerate(seq)`.
-py    insecure-rng                     `random.random` / `random.choice` / `random.randint` for tokens / ids.
-py    requests-no-timeout              `requests.get/post/...` without `timeout=`.
-py    httpx-no-timeout                 `httpx.get/post/AsyncClient()` without `timeout=`.
-py    f-string-into-sql                `execute(f"SELECT …")` — SQL injection.
-py    f-string-into-shell              `subprocess.run([f"…"])` — shell injection.
-py    todo-no-issue                    New `# TODO` without an issue ref (#123 / GH-123 / ENG-123).
-py    **kwargs-passthrough             `def f(**kwargs)` with no further unpacking — type erasure layer.
-py    assert-non-test                  `assert` in non-test code — disabled under `-O`.
-py    print-non-test                   `print()` outside CLI / scripts — should be structured logger.
-py    time.sleep-non-test              `time.sleep` / `asyncio.sleep` in non-test code — usually a missing signal.
-py    os.environ.get                   `os.environ.get` outside config — config drift / perf smell.
-py    crypto-compare-eq                `secret/token/signature/hmac == …` — timing attack. Use `hmac.compare_digest`.
-py    dynamic-getattr                  `getattr(obj, name)` with non-literal name (no default) — usually wants a dict lookup.
-py    untyped-body-handler             FastAPI/Flask handler with `body: dict` / `payload: Any` — no Pydantic schema at the boundary.
-
-ts    explicit-any                     `: any` / `as any` — type-system bypass.
-ts    as-cast                          `as <T>` (excluding `as const` / `as unknown`).
-ts    non-null-assertion               `x!.field` — usually hiding a narrowing the compiler can't see.
-ts    loose-equality                   `==` / `!=` — use `===` / `!==`.
-ts    Math.random                      Insecure RNG for tokens / ids — use `crypto.randomBytes`.
-ts    console.log-non-test             `console.log/debug/info` in library code.
-ts    eslint-disable-no-reason         `eslint-disable` / `@ts-ignore` / `@ts-nocheck` with no rule code or word-reason.
-ts    fetch-no-signal                  `fetch(` without an `AbortSignal` — unbounded request.
-ts    JSON.parse-bare                  `JSON.parse(` without a schema validator (zod, valibot, …) around it.
-ts    empty-catch                      `.catch(() => {})` or `.catch(() => null)` — silenced promise rejection.
-ts    eval-or-Function                 `eval(` / `new Function(` — runtime code construction.
-ts    setTimeout-string                `setTimeout("…")` — eval form.
-ts    banned-type                      `Function` / `Object` parameter or property type — too wide.
-ts    axios-import                     `import … from "axios"` — has no default timeout; prefer `undici`/`fetch` + signal.
-ts    process.env-non-config           `process.env.X` outside `config/` — config drift.
-ts    todo-no-issue                    New `// TODO` without an issue ref.
-ts    catch-any                        `catch (e: any)` — TS 5+ defaults to `unknown`; explicit `any` defeats it.
-ts    crypto-compare-eq                `token/secret/signature === …` — timing attack. Use `crypto.timingSafeEqual`.
-ts    XMLHttpRequest                   `new XMLHttpRequest()` — legacy; use `fetch` + AbortSignal.
-ts    localStorage-secret              Token / secret / password / JWT in `localStorage` / `sessionStorage` — XSS exfiltration vector.
-
-go    ignored-err                      `_ = fn(...)` on a returned error.
-go    http.DefaultClient               No timeout. Use a configured client.
-go    math/rand-import                 `math/rand` for security tokens — use `crypto/rand`.
-go    fmt.Sprintf-into-sql             `fmt.Sprintf("SELECT …")` — SQL injection.
-go    fmt.Errorf-no-wrap               `fmt.Errorf("...: " + err.Error())` style or no `%w` verb — error wrapping lost.
-go    nolint-no-reason                 `// nolint` with no rule code or word-reason.
-go    panic-non-test                   `panic(` in non-test code — input validation should return error.
-go    regexp-MustCompile-in-func       `regexp.MustCompile` inside a function — recompiles per call.
-go    ioutil-deprecated                `ioutil.*` — replaced by `io` / `os` in Go 1.16+.
-go    time.Sleep-non-test              `time.Sleep` in non-test code — usually a missing signal.
-go    empty-interface                  `interface{}` parameter / field — use `any` (Go 1.18+) or a real interface.
-go    recover-bare                     `recover()` without re-panic / logged-and-rethrown.
-go    todo-no-issue                    New `// TODO` without an issue ref.
-go    context.Background-non-entry     `context.Background()` outside main/test — should propagate request ctx.
-go    crypto-compare-eq                `Token/Secret/Signature/HMAC == …` — timing attack. Use `hmac.Equal` / `subtle.ConstantTimeCompare`.
-go    os.Setenv-in-test                `os.Setenv` in *_test.go — race risk with parallel tests; use `t.Setenv` (Go 1.17+).
-go    time.Now-in-test                 `time.Now()` in *_test.go — non-deterministic; inject a clock.
-
-(Manual-only Go checks — too noisy for a one-line regex; flag during the prose pass.)
-go    defer-in-loop                    `defer` inside a `for` loop — fd / handle pileup. Use `go vet -vettool=loopvar` or wrap loop body in a closure.
-go    go-func-fire-forget              `go func() { … }()` without a stop signal (`ctx` / `errgroup`) — goroutine leak.
-TABLE
+# Reads a zero-context diff and prints "path:line" for every added line.
+added_lines() {
+  awk '
+    /^\+\+\+ / { path = substr($0, 5); sub(/\t$/, "", path); sub(/^b\//, "", path); next }
+    /^@@ / {
+      split($3, range, ","); start = substr(range[1], 2) + 0
+      count = (range[2] == "") ? 1 : range[2] + 0
+      for (i = 0; i < count; i++) print path ":" (start + i)
+    }'
 }
 
-if [ "$LIST_PATTERNS" -eq 1 ]; then
-  print_pattern_table
-  exit 0
-fi
+gitdiff() {
+  git -c core.quotepath=off diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ \
+    --diff-filter=AMR "$@"
+}
 
-# ---------------------------------------------------------------------------
-# Collect changed files
-# ---------------------------------------------------------------------------
+# Copies files as they exist at a revision (or in the index) so that the scanned
+# text and the line numbers always belong to the same version.
+materialize() {
+  local rev="$1" path
+  mkdir -p "$TMP/tree"
+  while IFS= read -r path; do
+    mkdir -p "$TMP/tree/$(dirname "$path")"
+    git show "$rev:$path" > "$TMP/tree/$path" 2>/dev/null || die "cannot read $path at ${rev:-index}"
+  done < "$TMP/files"
+  SCAN_ROOT="$TMP/tree"
+}
 
-if [ -n "$EXPLICIT_PATHS" ]; then
-  # Word-splitting on $EXPLICIT_PATHS is intentional for glob expansion.
-  # shellcheck disable=SC2086
-  CHANGED=$(git ls-files $EXPLICIT_PATHS 2>/dev/null)
-elif [ "$STAGED" -eq 1 ]; then
-  CHANGED=$(git diff --cached --name-only --diff-filter=AM 2>/dev/null)
-else
-  CHANGED=$(git diff --name-only --diff-filter=AM "$BASE_REF...$HEAD_REF" 2>/dev/null)
-fi
+prepare() {
+  local root
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+  TMP=$(mktemp -d) || die "cannot create a temporary directory"
+  : > "$TMP/added"
 
-if [ -z "$CHANGED" ]; then
-  echo "review-scan: no changed files" >&2
-  exit 0
-fi
-
-PY_FILES=$(echo "$CHANGED" | grep -E '\.py$' || true)
-TS_FILES=$(echo "$CHANGED" | grep -E '\.(ts|tsx|js|jsx|mjs|cjs)$' || true)
-GO_FILES=$(echo "$CHANGED" | grep -E '\.go$' || true)
-
-PY_NON_TEST=$(echo "$PY_FILES" | grep -v '_test\.py$' || true)
-PY_NON_INFRA=$(echo "$PY_NON_TEST" | grep -v -E '(^cli/|/cli/|scripts/|/config(_[a-z]+)?\.py$)' || true)
-TS_NON_TEST=$(echo "$TS_FILES" | grep -v -E '(_test\.|\.test\.|\.spec\.|/test/|/__tests__/)' || true)
-TS_NON_CONFIG=$(echo "$TS_NON_TEST" | grep -v -E '(^config/|/config/|\.config\.|env\.ts$)' || true)
-GO_NON_TEST=$(echo "$GO_FILES" | grep -v '_test\.go$' || true)
-
-HITS_TOTAL=0
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-# scan LANG TAG FILES PATTERN [INVERT_PATTERN]
-#  - LANG / TAG: labels for the output line
-#  - FILES: newline-separated file list (may be empty — function no-ops)
-#  - PATTERN: ERE passed to grep -nE
-#  - INVERT_PATTERN (optional): rows matching this are filtered out
-#    (justifications, e.g. `noqa.*[A-Za-z]{6,}` for a noqa with a real reason).
-scan() {
-  local lang="$1"
-  local tag="$2"
-  local files="$3"
-  local pattern="$4"
-  local invert="${5:-}"
-
-  if [ -z "$files" ]; then
+  if [ "$MODE" = paths ]; then
+    # Resolve from the caller's directory, print from the repository root.
+    git -c core.quotepath=off ls-files --full-name -- "${PATHS[@]}" > "$TMP/files" || die "cannot list files"
+    [ -s "$TMP/files" ] || die "no tracked files match: ${PATHS[*]}"
+    WHOLE_FILES=1
+    cd "$root" || die "cannot enter $root"
+    SCAN_ROOT="$root"
     return
   fi
 
-  local hits
-  # Word splitting on $files is intentional (multi-file grep).
-  # shellcheck disable=SC2086
-  if [ -n "$invert" ]; then
-    hits=$(grep -nE "$pattern" $files 2>/dev/null | grep -v -E "$invert" || true)
-  else
-    hits=$(grep -nE "$pattern" $files 2>/dev/null || true)
+  cd "$root" || die "cannot enter $root"
+  SCAN_ROOT="$root"
+
+  if [ "$MODE" = staged ]; then
+    gitdiff --cached --name-only > "$TMP/files" || die "git diff failed"
+    gitdiff --cached -U0 | added_lines > "$TMP/added" || die "git diff failed"
+    materialize ""
+    return
   fi
 
-  if [ -n "$hits" ]; then
-    while IFS= read -r line; do
-      echo "$lang | $tag | $line"
-      HITS_TOTAL=$((HITS_TOTAL + 1))
-    done <<< "$hits"
+  if [ -z "$BASE" ]; then
+    local candidate
+    for candidate in origin/HEAD origin/main origin/master main master; do
+      if git rev-parse --verify --quiet "$candidate^{commit}" >/dev/null; then BASE="$candidate"; break; fi
+    done
+    [ -n "$BASE" ] || die "no main branch found; pass a base revision"
+  fi
+  git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || die "unknown revision: $BASE"
+
+  local merge_base
+  if [ -n "$HEAD_REF" ]; then
+    git rev-parse --verify --quiet "$HEAD_REF^{commit}" >/dev/null || die "unknown revision: $HEAD_REF"
+    merge_base=$(git merge-base "$BASE" "$HEAD_REF") || die "$BASE and $HEAD_REF share no history"
+    gitdiff --name-only "$merge_base" "$HEAD_REF" > "$TMP/files" || die "git diff failed"
+    gitdiff -U0 "$merge_base" "$HEAD_REF" | added_lines > "$TMP/added" || die "git diff failed"
+    materialize "$HEAD_REF"
+  else
+    merge_base=$(git merge-base "$BASE" HEAD) || die "$BASE and HEAD share no history"
+    gitdiff --name-only "$merge_base" > "$TMP/files" || die "git diff failed"
+    gitdiff -U0 "$merge_base" | added_lines > "$TMP/added" || die "git diff failed"
+    git -c core.quotepath=off ls-files --others --exclude-standard > "$TMP/untracked" || die "cannot list untracked files"
+    local path
+    while IFS= read -r path; do
+      [ -f "$path" ] || continue
+      echo "$path" >> "$TMP/files"
+      awk -v p="$path" '{ print p ":" FNR }' "$path" >> "$TMP/added"
+    done < "$TMP/untracked"
   fi
 }
 
-# Justification matcher — common to noqa / nolint / eslint-disable.
-# Accepts: a lint rule code (e.g. E501, F401, ARG002, TS2304, S101) OR a
-# ≥4-letter lowercase word (e.g. "cycle", "shadow", "broken").
-_HAS_REASON='([A-Z]{1,5}[0-9]{2,4}|[a-z]{4,})'
+TEST_RE='(^|/)(tests?|__tests__|testdata)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)conftest\.py$'
+CONFIG_RE='(^|/)(config|settings|env)[^/]*(/|\.(py|go|[cm]?[jt]s)$)|\.config\.[cm]?[jt]s$'
+TOOL_RE='(^|/)(scripts|cli|bin|cmd|tools)/|(^|/)(cli|main|__main__)\.(py|go|[cm]?[jt]s)$'
+
+# Writes one file list per language and scope.
+split_files() {
+  local lang ext
+  for lang in py ts go sql; do
+    case "$lang" in
+      py) ext='\.pyi?$' ;;
+      ts) ext='\.[cm]?[jt]sx?$' ;;
+      go) ext='\.go$' ;;
+      sql) ext='\.sql$' ;;
+    esac
+    grep -E "$ext" "$TMP/files" > "$TMP/$lang.all"
+    grep -vE "$TEST_RE" "$TMP/$lang.all" > "$TMP/$lang.src"
+    grep -E "$TEST_RE" "$TMP/$lang.all" > "$TMP/$lang.test"
+    grep -vE "$CONFIG_RE|$TOOL_RE" "$TMP/$lang.src" > "$TMP/$lang.app"
+    FILE_COUNT=$((FILE_COUNT + $(wc -l < "$TMP/$lang.all")))
+  done
+}
 
 # ---------------------------------------------------------------------------
-# Python pass
+# rule LANG TAG SCOPE PATTERN EXCLUDE DESCRIPTION
+#   SCOPE:   all | src (not tests) | test | app (not tests, config or command-line tools)
+#   EXCLUDE: ERE on the line's text that marks it as fine; empty for none
+# Each rule is defined once, and used for both scanning and --list-patterns.
 # ---------------------------------------------------------------------------
+rule() {
+  local lang="$1" tag="$2" scope="$3" pattern="$4" exclude="$5" description="$6"
+  if [ "$LIST" -eq 1 ]; then
+    printf '%-4s %-26s %-5s %s\n' "$lang" "$tag" "$scope" "$description"
+    return
+  fi
+  local files="$TMP/$lang.$scope"
+  [ -s "$files" ] || return 0
 
-if [ -n "$PY_FILES" ]; then
-  scan py "except-pass"            "$PY_FILES" '^\s*(except\s*:|except\s+Exception\s*:)\s*pass\s*$'
-  scan py "except-baseexception"   "$PY_FILES" '^\s*except\s+BaseException'
-  scan py "noqa-no-reason"         "$PY_FILES" '#\s*(noqa|type:\s*ignore)(\s|$|:)' "(noqa|type:\\s*ignore)[^#]{0,200}$_HAS_REASON"
-  scan py "inline-import"          "$PY_FILES" '^\s{4,}(import\s|from\s+\S+\s+import\s)'
-  scan py "mutable-default-arg"    "$PY_FILES" 'def\s+\w+\([^)]*=\s*(\[\]|\{\}|set\(\))'
-  scan py "==None/True/False"      "$PY_FILES" '==\s*(None|True|False)\b|\b(None|True|False)\s*=='
-  scan py "range(len(...))"        "$PY_FILES" 'range\(len\('
-  scan py "insecure-rng"           "$PY_FILES" 'random\.(random|choice|randint|sample)\('
-  scan py "requests-no-timeout"    "$PY_FILES" '\brequests\.(get|post|put|delete|patch)\(' 'timeout\s*='
-  scan py "httpx-no-timeout"       "$PY_FILES" '\bhttpx\.(get|post|put|delete|AsyncClient\(\s*\))' 'timeout\s*='
-  scan py "f-string-into-sql"      "$PY_FILES" '\b(execute|executemany|query|run)\(\s*f["\x27]'
-  scan py "f-string-into-shell"    "$PY_FILES" 'subprocess\.(run|Popen|check_output|check_call)\(\s*\[?\s*f["\x27]'
-  scan py "todo-no-issue"          "$PY_FILES" '(#|//)\s*TODO(\s|:|$)' '(#[0-9]+|GH-[0-9]+|[A-Z]+-[0-9]+)'
-  scan py "**kwargs-passthrough"   "$PY_FILES" 'def\s+\w+\([^)]*\*\*kwargs[^)]*\):\s*$'
-  # Token/secret/hash equality compare — timing attack. Heuristic: `==` or `!=`
-  # near a variable name that ends in `token`/`secret`/`signature`/`hmac`/
-  # `api_key`/`auth`/`hash`/`digest`. Use `hmac.compare_digest` instead.
-  scan py "crypto-compare-eq"      "$PY_FILES" '\b\w*(token|secret|signature|hmac|api_key|digest|auth_hash)\w*\s*(==|!=)\s*'
-  # Dynamic `getattr(obj, name)` where name is not a string literal — usually
-  # wants a `dict` lookup or `match`. Whitelist common safe defaults (str
-  # second arg + a default).
-  scan py "dynamic-getattr"        "$PY_FILES" '\bgetattr\(\s*\w+\s*,\s*[a-z_][a-zA-Z0-9_]*\s*[,)]' 'getattr\(\s*\w+\s*,\s*[a-z_][a-zA-Z0-9_]*\s*,\s*["\x27]'
-  # FastAPI / Starlette / Flask route handler taking an untyped dict body — no
-  # Pydantic / Marshmallow schema at the boundary. Heuristic: `def NAME(...)
-  # body|payload|data|req: dict[...]` in a file that imports from `fastapi`/
-  # `starlette`/`flask`.
-  scan py "untyped-body-handler"   "$PY_FILES" 'def\s+\w+\([^)]*\b(body|payload|data|req|request_body)\s*:\s*(dict|Dict|Any|object)\b'
+  local status
+  (cd "$SCAN_ROOT" && tr '\n' '\0' < "$files" | xargs -0 grep -nHE -e "$pattern" /dev/null) > "$TMP/hits" 2> "$TMP/err"
+  status=$?
+  # 1 (grep) and 123 (GNU xargs) both mean "no match somewhere"; stderr shows real errors.
+  if [ "$status" -ne 0 ] && [ -s "$TMP/err" ]; then
+    die "pattern $lang/$tag failed: $(head -n 1 "$TMP/err")"
+  fi
+  [ -s "$TMP/hits" ] || return 0
+
+  if [ "$WHOLE_FILES" -eq 0 ]; then
+    awk 'NR == FNR { added[$0] = 1; next }
+         match($0, /:[0-9]+:/) { if (substr($0, 1, RSTART + RLENGTH - 2) in added) print }' \
+      "$TMP/added" "$TMP/hits" > "$TMP/kept"
+    mv "$TMP/kept" "$TMP/hits"
+  fi
+
+  local line text
+  while IFS= read -r line; do
+    text="${line#*:}"; text="${text#*:}"
+    if [ -n "$exclude" ] && printf '%s\n' "$text" | grep -qE -e "$exclude"; then continue; fi
+    printf '%s | %s | %s\n' "$lang" "$tag" "$line"
+    HITS=$((HITS + 1))
+  done < "$TMP/hits"
+}
+
+if [ "$LIST" -eq 1 ]; then
+  printf '%-4s %-26s %-5s %s\n' LANG PATTERN SCOPE "LOOKS FOR"
+else
+  prepare
+  split_files
+  if [ "$FILE_COUNT" -eq 0 ]; then
+    echo "review-scan: no Python, Go, TypeScript, JavaScript or SQL files in scope; nothing was scanned"
+    exit 0
+  fi
 fi
 
-if [ -n "$PY_NON_TEST" ]; then
-  scan py "assert-non-test"        "$PY_NON_TEST" '^\s*assert\s+'
-  scan py "print-non-test"         "$PY_NON_TEST" '^\s*print\(' '#\s*noqa'
-  scan py "time.sleep-non-test"    "$PY_NON_TEST" '^\s*(time\.sleep|await\s+asyncio\.sleep)\('
-fi
+Q="[\"']"
+SECRETISH='(token|secret|signature|hmac|api_?key|digest|password)'
+ISSUE='#[0-9]+|[A-Z][A-Z0-9]+-[0-9]+|https?://'
 
-if [ -n "$PY_NON_INFRA" ]; then
-  scan py "os.environ.get"         "$PY_NON_INFRA" 'os\.environ\.(get|\[)'
-fi
+# --- Python ----------------------------------------------------------------
+rule py swallowed-exception   src  '^[[:space:]]*except([[:space:]]+(Exception|BaseException))?([[:space:]]+as[[:space:]]+[a-z_]+)?[[:space:]]*:[[:space:]]*(pass|\.\.\.)?[[:space:]]*$' '' 'Bare or broad except; check that it logs and re-raises'
+rule py suppression-no-reason all  '#[[:space:]]*(noqa|type:[[:space:]]*ignore)[[:space:]]*$' '' 'noqa or type: ignore without a rule'
+rule py mutable-default       all  'def[[:space:]].*=[[:space:]]*(\[\]|\{\}|set\(\)|dict\(\)|list\(\))[[:space:]]*[,)]' '' 'Mutable default argument shared between calls'
+rule py weak-random           src  '\brandom\.(random|choice|choices|randint|randrange|sample|getrandbits)\(' '' 'Not suitable for tokens or ids; use secrets'
+rule py secret-equality       src  "[a-zA-Z_]*${SECRETISH}[a-zA-Z_]*[[:space:]]*(==|!=)" '(==|!=)[[:space:]]*(None|""|'"''"')' 'Secret compared with ==; use hmac.compare_digest'
+rule py http-no-timeout       src  '\brequests\.(get|post|put|delete|patch|head|request)\(' 'timeout' 'requests has no default timeout'
+rule py timeout-disabled      src  'timeout[[:space:]]*=[[:space:]]*None' '' 'Timeout switched off'
+rule py tls-verify-off        all  'verify[[:space:]]*=[[:space:]]*False|_create_unverified_context|CERT_NONE' '' 'Certificate verification disabled'
+rule py sql-string-build      all  "(execute|executemany|fetch|fetchrow|fetchval|fetchall|text|raw)\([[:space:]]*(f${Q}|${Q}.*${Q}[[:space:]]*(%|\+|\.format))" '' 'SQL built from strings'
+rule py shell-true            all  'shell[[:space:]]*=[[:space:]]*True|\bos\.(system|popen)\(' '' 'Shell execution'
+rule py unsafe-deserialize    all  '\b(pickle|marshal|dill|cloudpickle)\.loads?\(|\byaml\.(load|unsafe_load|full_load)\(|\btorch\.load\(' 'SafeLoader|weights_only[[:space:]]*=[[:space:]]*True' 'Deserializer that can execute code'
+rule py eval-exec             src  '(^|[^.a-zA-Z_])(eval|exec)\(' '' 'Dynamic code execution'
+rule py blocking-sleep        src  '\btime\.sleep\(' '' 'Blocks the event loop in async code; may hide a missing signal'
+rule py unbounded-gather      src  'gather\([[:space:]]*\*' '' 'One task per element with no limit'
+rule py dropped-task          src  '^[[:space:]]*(asyncio\.)?(create_task|ensure_future)\(' '' 'Task result discarded; exceptions vanish'
+rule py unbounded-cache       src  'lru_cache\([[:space:]]*(maxsize[[:space:]]*=[[:space:]]*)?None|@(functools\.)?cache[[:space:]]*$' '' 'Cache with no size limit'
+rule py unbounded-queue       src  '\b(Queue|SimpleQueue|deque)\([[:space:]]*\)' '' 'Queue or deque with no size limit'
+rule py read-everything       src  '\.(fetchall|readlines)\(\)|\.read\(\)' '' 'Reads the whole input into memory'
+rule py naive-datetime        src  'datetime\.(now\([[:space:]]*\)|utcnow\()' '' 'Datetime without a time zone'
+rule py env-outside-config    app  'os\.(environ|getenv)' '' 'Environment read outside configuration'
+rule py assert-in-source      src  '^[[:space:]]*assert[[:space:](]' '' 'assert is removed under -O'
+rule py print-in-source       app  '^[[:space:]]*print\(' '' 'print instead of structured logging'
+rule py dynamic-getattr       src  '\bgetattr\([[:space:]]*[a-zA-Z0-9_.]+[[:space:]]*,[[:space:]]*[a-zA-Z_][a-zA-Z0-9_.]*[[:space:]]*[,)]' "getattr\([^,]*,[^,]*,[[:space:]]*${Q}" 'Attribute name chosen at run time; prefer a lookup table, and never use untrusted names'
+rule py untyped-body          src  'def[[:space:]]+[a-zA-Z0-9_]+\(([^)]*[^a-zA-Z0-9_)])?(body|payload|data|req|request_body)[[:space:]]*:[[:space:]]*(dict|Dict|Any|object)\b' '' 'Untyped input; if this is a request handler, validate it with a schema'
+rule py todo-no-issue         all  '#[[:space:]]*(TODO|FIXME|HACK|XXX)' "$ISSUE" 'TODO without an issue reference'
 
-# ---------------------------------------------------------------------------
-# TypeScript / JavaScript pass
-# ---------------------------------------------------------------------------
+# --- TypeScript and JavaScript ---------------------------------------------
+rule ts any-type              src  '(:|<|\bas)[[:space:]]*any\b' '' 'any switches off type checking'
+rule ts double-cast           src  'as[[:space:]]+unknown[[:space:]]+as\b' '' 'Cast that bypasses type checking'
+rule ts non-null-assertion    src  '[])a-zA-Z0-9_]!(\.|\[|;|,|\))' '' 'Non-null assertion'
+rule ts suppression-no-reason all  '@ts-(ignore|nocheck|expect-error)[[:space:]]*(\*/)?[[:space:]]*$|eslint-disable(-next-line|-line)?[[:space:]]*(\*/)?[[:space:]]*$' '' 'Suppression without rule or reason'
+rule ts loose-equality        src  '[^=!<>](==|!=)([^=]|$)' '(==|!=)[[:space:]]*null' '== or != instead of === or !=='
+rule ts weak-random           src  '\bMath\.random\(' '' 'Not suitable for tokens or ids; use crypto'
+rule ts secret-equality       src  "[a-zA-Z_]*([Tt]oken|[Ss]ecret|[Ss]ignature|[Hh]mac|[Aa]piKey|[Dd]igest|[Pp]assword)[a-zA-Z_]*[[:space:]]*[!=]==?" '[!=]==?[[:space:]]*(null|undefined|""|'"''"')|typeof' 'Secret compared with ===; use crypto.timingSafeEqual'
+rule ts fetch-no-signal       src  '\bfetch\(' 'signal' 'fetch without a timeout signal on this line'
+rule ts unvalidated-json      src  '\bJSON\.parse\(' '\.(safeParse|parse)\([[:space:]]*JSON\.parse' 'Parsed JSON; check that a schema validates it'
+rule ts empty-catch           src  'catch[[:space:]]*(\([^)]*\))?[[:space:]]*\{[[:space:]]*\}|\.catch\([[:space:]]*\([^)]*\)[[:space:]]*=>[[:space:]]*(\{[[:space:]]*\}|null|undefined)[[:space:]]*\)' '' 'Error swallowed'
+rule ts dynamic-code          all  "\beval\(|new[[:space:]]+Function\(|setTimeout\([[:space:]]*${Q}" '' 'Dynamic code execution'
+rule ts html-injection        src  'dangerouslySetInnerHTML|\.(innerHTML|outerHTML)[[:space:]]*=[^=]|document\.write\(' '' 'Raw HTML inserted'
+rule ts sql-string-build      all  '\.(query|execute|raw|unsafe)\([[:space:]]*`[^`]*\$\{' '' 'SQL built with a plain template string'
+rule ts shell-exec            all  '\b(exec|execSync)\([[:space:]]*(`|.*\+)|shell:[[:space:]]*true' '' 'Shell execution'
+rule ts tls-verify-off        all  'rejectUnauthorized:[[:space:]]*false|NODE_TLS_REJECT_UNAUTHORIZED' '' 'Certificate verification disabled'
+rule ts token-in-storage      src  '(local|session)Storage\.setItem\(.*([Tt]oken|[Ss]ecret|[Pp]assword|jwt|JWT)' '' 'Credential readable by any script on the page'
+rule ts unbounded-promise-all src  'Promise\.(all|allSettled)\([^)]*\.map\(' 'limit' 'One promise per element with no limit'
+rule ts async-foreach         src  '\.forEach\([[:space:]]*async\b' '' 'forEach does not await; errors are lost'
+rule ts quadratic-spread      src  '\.reduce\(.*(\.\.\.acc|\.\.\.prev)' '' 'Copies the accumulator for every element'
+rule ts json-clone            src  'JSON\.parse\([[:space:]]*JSON\.stringify' '' 'Deep copy through JSON'
+rule ts xml-http-request      src  '\bnew[[:space:]]+XMLHttpRequest\b' '' 'Legacy request API; use fetch with an abort signal'
+rule ts env-outside-config    app  '\bprocess\.env\b' '' 'Environment read outside configuration'
+rule ts console-in-source     app  '^[[:space:]]*console\.(log|debug|info)\(' '' 'console instead of structured logging'
+rule ts todo-no-issue         all  '(//|\*)[[:space:]]*(TODO|FIXME|HACK|XXX)' "$ISSUE" 'TODO without an issue reference'
 
-if [ -n "$TS_FILES" ]; then
-  scan ts "explicit-any"             "$TS_FILES" '(:|<|>|,|\()\s*any\b|\bas\s+any\b'
-  scan ts "as-cast"                  "$TS_FILES" '\bas\s+[A-Z][A-Za-z0-9_<>]*' 'as\s+const\b|as\s+unknown\b'
-  scan ts "non-null-assertion"       "$TS_FILES" '[a-zA-Z_$][a-zA-Z0-9_$]*!\.[a-zA-Z_$]'
-  scan ts "loose-equality"           "$TS_FILES" '[^=!<>](==|!=)([^=]|$)'
-  scan ts "Math.random"              "$TS_FILES" '\bMath\.random\('
-  scan ts "eslint-disable-no-reason" "$TS_FILES" '(eslint-disable|@ts-ignore|@ts-nocheck)(\s|$|-)' "(eslint-disable|@ts-ignore|@ts-nocheck)[^/]{0,200}$_HAS_REASON"
-  scan ts "fetch-no-signal"          "$TS_FILES" '\bfetch\(' 'signal\s*:|AbortSignal'
-  scan ts "JSON.parse-bare"          "$TS_FILES" '\bJSON\.parse\('
-  scan ts "empty-catch"              "$TS_FILES" '\.catch\(\s*\(\s*\)\s*=>\s*(\{\s*\}|null|undefined)\s*\)'
-  scan ts "eval-or-Function"         "$TS_FILES" '\beval\(|new\s+Function\('
-  scan ts "setTimeout-string"        "$TS_FILES" 'setTimeout\(\s*["\x27]'
-  scan ts "banned-type"              "$TS_FILES" ':\s*(Function|Object)\b'
-  scan ts "axios-import"             "$TS_FILES" '^\s*(import|const|let|var)\s.*\baxios\b'
-  scan ts "todo-no-issue"            "$TS_FILES" '//\s*TODO' '(#[0-9]+|GH-[0-9]+|[A-Z]+-[0-9]+)'
-  # `catch (e: any)` — TS 5+ defaults to `unknown`; explicit `any` defeats it.
-  scan ts "catch-any"                "$TS_FILES" 'catch\s*\(\s*[a-zA-Z_$]\w*\s*:\s*any\b'
-  # Token/secret/signature equality — timing attack.
-  scan ts "crypto-compare-eq"        "$TS_FILES" '\b\w*(token|secret|signature|hmac|apiKey|digest)\w*\s*(===|!==|==|!=)\s*'
-  # Legacy XMLHttpRequest — usually a port-forgotten module.
-  scan ts "XMLHttpRequest"           "$TS_FILES" '\bnew\s+XMLHttpRequest\b'
-  # Secrets stashed in localStorage / sessionStorage — readable by any script on
-  # the origin (XSS exfiltration vector). Use httpOnly cookies.
-  scan ts "localStorage-secret"      "$TS_FILES" '(localStorage|sessionStorage)\.(setItem|set)\(\s*["\x27]?[^"\x27]*(token|secret|password|apiKey|jwt)'
-fi
+# --- Go --------------------------------------------------------------------
+rule go ignored-error         src  '(^[[:space:]]*|,[[:space:]]*)_[[:space:]]*:?=[[:space:]]*[a-zA-Z_][a-zA-Z0-9_.]*\(' '' 'Return value discarded; check whether it is an error'
+rule go default-http-client   src  '\bhttp\.(DefaultClient|Get|Post|PostForm|Head)\b' '' 'Default client has no timeout'
+rule go server-no-timeout     src  '\bhttp\.ListenAndServe(TLS)?\(' '' 'Server without read and write timeouts'
+rule go weak-random           src  "\"math/rand(/v2)?\"" '' 'Not suitable for tokens; use crypto/rand'
+rule go secret-equality       src  '[a-zA-Z_]*([Tt]oken|[Ss]ecret|[Ss]ignature|[Hh][Mm][Aa][Cc]|[Aa][Pp][Ii][Kk]ey|[Dd]igest|[Pp]assword)[a-zA-Z_]*[[:space:]]*(==|!=)' '(==|!=)[[:space:]]*(nil|"")' 'Secret compared with ==; use subtle.ConstantTimeCompare'
+rule go sql-string-build      all  '(Sprintf\([[:space:]]*["`]|["`])[[:space:]]*(SELECT|INSERT|UPDATE|DELETE)\b.*(%[svdq]|["`][[:space:]]*\+)' '' 'SQL built from strings'
+rule go tls-verify-off        all  'InsecureSkipVerify:[[:space:]]*true' '' 'Certificate verification disabled'
+rule go error-not-wrapped     src  'fmt\.Errorf\(.*(%[vs].*\berr\b|\berr\.Error\(\))' '%w' 'Error chain lost; use %w'
+rule go read-everything       src  '\b(io|ioutil)\.ReadAll\(' 'LimitReader|MaxBytesReader' 'Reads the whole input into memory'
+rule go fire-and-forget       src  '^[[:space:]]*go[[:space:]]+(func\(|[a-zA-Z_])' '' 'Goroutine; check its owner, exit and error path'
+rule go detached-context      app  '\bcontext\.(Background|TODO)\(\)' '' 'Request context not propagated'
+rule go regex-in-function     src  '^[[:space:]]+.*regexp\.(MustCompile|Compile)\(' '^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]+=[[:space:]]' 'Regex possibly compiled per call'
+rule go time-after            src  '\btime\.(After|Tick)\(' '' 'In a loop, creates a timer per iteration'
+rule go sleep-in-source       src  '\btime\.Sleep\(' '' 'Ignores cancellation'
+rule go panic-in-source       app  '^[[:space:]]*panic\(' '' 'panic outside startup code'
+rule go nolint-no-reason      all  '//[[:space:]]*nolint[[:space:]]*$' '' 'nolint without a linter name'
+rule go setenv-in-test        test '\bos\.Setenv\(' '' 'Leaks between tests; use t.Setenv'
+rule go time-now-in-test      test '\btime\.Now\(\)' '' 'Result depends on the wall clock; inject a clock'
+rule go sleep-in-test         test '\btime\.Sleep\(' '' 'Slow or flaky test; use a signal or a fake clock'
+rule go todo-no-issue         all  '//[[:space:]]*(TODO|FIXME|HACK|XXX)' "$ISSUE" 'TODO without an issue reference'
 
-if [ -n "$TS_NON_TEST" ]; then
-  scan ts "console.log-non-test"     "$TS_NON_TEST" '^\s*console\.(log|debug|info)\('
-fi
+# --- SQL files -------------------------------------------------------------
+rule sql index-blocks-writes  all  '[Cc][Rr][Ee][Aa][Tt][Ee][[:space:]]+([Uu][Nn][Ii][Qq][Uu][Ee][[:space:]]+)?[Ii][Nn][Dd][Ee][Xx]\b' '[Cc][Oo][Nn][Cc][Uu][Rr][Rr][Ee][Nn][Tt][Ll][Yy]' 'Index build that blocks writes in Postgres'
+rule sql destructive-ddl      all  '[Dd][Rr][Oo][Pp][[:space:]]+([Tt][Aa][Bb][Ll][Ee]|[Cc][Oo][Ll][Uu][Mm][Nn])|[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee][[:space:]]' '' 'Data removed; check that no running code uses it'
+rule sql rename               all  '[Rr][Ee][Nn][Aa][Mm][Ee][[:space:]]+([Cc][Oo][Ll][Uu][Mm][Nn]|[Tt][Oo])\b' '' 'Rename breaks code that is still running'
+rule sql type-change          all  '[Aa][Ll][Tt][Ee][Rr][[:space:]]+[Cc][Oo][Ll][Uu][Mm][Nn].*[Tt][Yy][Pp][Ee]\b' '' 'May rewrite the table under an exclusive lock'
+rule sql set-not-null         all  '[Ss][Ee][Tt][[:space:]]+[Nn][Oo][Tt][[:space:]]+[Nn][Uu][Ll][Ll]' '' 'Scans the table under an exclusive lock unless a check is validated first'
+rule sql constraint-scan      all  '[Aa][Dd][Dd][[:space:]]+[Cc][Oo][Nn][Ss][Tt][Rr][Aa][Ii][Nn][Tt].*([Ff][Oo][Rr][Ee][Ii][Gg][Nn]|[Cc][Hh][Ee][Cc][Kk])' '[Nn][Oo][Tt][[:space:]]+[Vv][Aa][Ll][Ii][Dd]' 'Add NOT VALID, then validate separately'
+rule sql select-star          all  '[Ss][Ee][Ll][Ee][Cc][Tt][[:space:]]+\*' '' 'Fetches every column'
+rule sql offset-pagination    all  '\b[Oo][Ff][Ff][Ss][Ee][Tt][[:space:]]+[0-9$:?]' '' 'Cost grows with page depth'
 
-if [ -n "$TS_NON_CONFIG" ]; then
-  scan ts "process.env-non-config"   "$TS_NON_CONFIG" '\bprocess\.env\.[A-Z]'
-fi
-
-# ---------------------------------------------------------------------------
-# Go pass
-# ---------------------------------------------------------------------------
-
-if [ -n "$GO_FILES" ]; then
-  scan go "ignored-err"             "$GO_FILES" '^\s*_\s*,?\s*=\s*[a-zA-Z][A-Za-z0-9_.]*\(' 'if\s+_\s*='
-  scan go "http.DefaultClient"      "$GO_FILES" '\bhttp\.DefaultClient\b'
-  scan go "math/rand-import"        "$GO_FILES" '^\s*["\x27]math/rand["\x27]'
-  scan go "fmt.Sprintf-into-sql"    "$GO_FILES" 'fmt\.Sprintf\([^)]*\b(SELECT|INSERT|UPDATE|DELETE)\b'
-  # fmt.Errorf with `+ err.Error()` or without `%w` — both lose the chain.
-  scan go "fmt.Errorf-no-wrap"      "$GO_FILES" 'fmt\.Errorf\([^)]*\+\s*[a-zA-Z_][a-zA-Z0-9_.]*\.Error\(\)|fmt\.Errorf\("[^"]*"[^%]*\b(err|e)\b\s*\)'
-  scan go "nolint-no-reason"        "$GO_FILES" '//\s*nolint(\s|$|:)' "nolint[^/]{0,200}$_HAS_REASON"
-  # `^\s+regexp\.MustCompile\(` — leading whitespace heuristic for "inside a
-  # function body" (vs module-level `var foo = regexp.MustCompile(...)` which
-  # starts at column 0). False positives when MustCompile is the first
-  # statement of a function (rare and still flag-worthy).
-  scan go "regexp-MustCompile-in-func" "$GO_FILES" '^\s+regexp\.MustCompile\('
-  scan go "ioutil-deprecated"       "$GO_FILES" '\bioutil\.'
-  scan go "empty-interface"         "$GO_FILES" '\binterface\s*\{\s*\}'
-  scan go "todo-no-issue"           "$GO_FILES" '//\s*TODO' '(#[0-9]+|GH-[0-9]+|[A-Z]+-[0-9]+)'
-  # NOTE: `defer-in-loop` and `go-func-fire-forget` are documented in
-  # --list-patterns but not auto-scanned — a one-line regex flags every `for`
-  # or `go func()`, ~80% false positive. Both need AST-aware tooling (`go vet
-  # -vettool=loopvar` / `errgroup` audit). Flag manually during the prose pass.
-fi
-
-if [ -n "$GO_NON_TEST" ]; then
-  scan go "panic-non-test"          "$GO_NON_TEST" '^\s*panic\('
-  scan go "time.Sleep-non-test"     "$GO_NON_TEST" '\btime\.Sleep\('
-  scan go "recover-bare"            "$GO_NON_TEST" '\brecover\(\)' 'panic\(|log\.|logger\.'
-  # context.Background() in non-main, non-test code — should propagate request
-  # context. Whitelist `main.go` (legit) and tests above.
-  scan go "context.Background-non-entry" "$GO_NON_TEST" '\bcontext\.Background\(\)' '^cmd/.*main\.go|/main\.go'
-  # crypto/hmac compare via == — timing attack. Use `hmac.Equal` or
-  # `subtle.ConstantTimeCompare`.
-  scan go "crypto-compare-eq"       "$GO_NON_TEST" '\b\w*(Token|Secret|Signature|HMAC|APIKey|Digest)\w*\s*(==|!=)\s*'
-fi
-
-# Go test-file races / non-determinism.
-GO_TEST_FILES=$(echo "$GO_FILES" | grep '_test\.go$' || true)
-if [ -n "$GO_TEST_FILES" ]; then
-  # os.Setenv in tests races with parallel tests — use t.Setenv (Go 1.17+).
-  scan go "os.Setenv-in-test"       "$GO_TEST_FILES" '\bos\.Setenv\('
-  # time.Now in tests — non-deterministic; inject a clock.
-  scan go "time.Now-in-test"        "$GO_TEST_FILES" '\btime\.Now\(\)'
-fi
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
+[ "$LIST" -eq 1 ] && exit 0
 
 echo
-if [ "$HITS_TOTAL" -eq 0 ]; then
-  echo "review-scan: clean (0 hits across $(echo "$CHANGED" | wc -l | tr -d ' ') changed files)"
+if [ "$HITS" -eq 0 ]; then
+  echo "review-scan: 0 hits in $FILE_COUNT file(s). This does not show that the change is correct."
   exit 0
-else
-  echo "review-scan: $HITS_TOTAL hit(s) — triage each as finding or justified-and-suppress"
-  echo "             see code-craft SKILL.md > Review checklist > Fast pass > Mechanical scan"
-  exit 1
 fi
+echo "review-scan: $HITS hit(s) in $FILE_COUNT file(s). Triage each: finding, justified, or false positive."
+exit 1

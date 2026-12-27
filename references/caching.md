@@ -5,7 +5,7 @@ Open when adding, modifying, or auditing a cache — in-process LRU, Redis/Memca
 ## Three questions before the cache
 
 1. **What is the consistency requirement?** Strong / read-your-writes / eventual / "stale is fine for N minutes." Match the cache to it. Strong consistency + cache = surgical pattern; eventual consistency + cache = the easy case.
-2. **What's the hit rate going to be?** Cache only pays off above ~70% hit rate. Below that, you're adding latency (the lookup) without the benefit. *Measure* it; don't assume.
+2. **What's the hit rate going to be?** A cache helps latency when `hit_rate × origin_cost > lookup_cost`, so an expensive origin justifies a low hit rate and a cheap one may not justify any. *Measure* it; don't assume. Also ask whether the origin survives the cache being empty. If not, the cache is a required component and needs to be run like one.
 3. **What's the invalidation strategy?** TTL? Write-through? Explicit invalidate? Each has known failure modes (below). "We'll figure it out later" = caching bug in production.
 
 ## Cache topologies
@@ -18,7 +18,7 @@ Open when adding, modifying, or auditing a cache — in-process LRU, Redis/Memca
 | **HTTP / CDN cache** | Read-heavy public traffic; URL-shaped keys; cache headers control TTL. |
 | **DB query cache (built-in / materialized view)** | Recompute expensive on write rather than read; trade write cost for read latency. |
 
-Don't stack cleverly. One cache layer per call path; reasoning grows quadratic with layers.
+Avoid stacking layers. Staleness adds up across them, and invalidation has to reach every one.
 
 ## Cache stampede (thundering herd)
 
@@ -61,9 +61,9 @@ return value
 - `beta` = aggressiveness; 1.0 is the standard default. Higher = refresh sooner.
 - `random()` is in (0, 1].
 
-Effect: as `now` approaches `ttl_expires`, the probability of an early refresh rises. The hot key gets refreshed *before* the cliff. Demonstrated to cut DB queries from 10k → 3–5 under 10k concurrent readers (Symfony's implementation reference).
+Effect: as `now` approaches expiry, the probability of an early refresh rises, so a hot key is normally refreshed *before* the cliff by one or a few readers. It needs steady traffic on the key; it does nothing for cold keys.
 
-Implementations: Symfony Cache (PHP), bundled in Redis client libraries, or a 20-line wrapper in any language.
+A simpler alternative is **stale-while-revalidate**: keep a soft and a hard expiry. Between the two, serve the stale value and let one caller refresh in the background. It also keeps you running when the origin is down.
 
 ### 3. TTL jitter
 
@@ -80,20 +80,20 @@ Cheap, universal. Apply by default; combines with the patterns above.
 
 singleflight (per-process coalescing) + XFetch (cross-process pre-expiry refresh) + TTL jitter (avoid synchronized expirations) + monitoring (hit rate, recompute latency, stampede metric).
 
-A distributed lock around recompute is *also* an option but the worst of the four — adds Redis round-trips to every miss, has its own contention failure modes, and singleflight already covers most of the win.
+A distributed lock around recompute is a fourth option, worth it only when a recompute is so expensive that one per instance is too many. It adds round trips to each miss and needs a lease plus a fallback for when the holder dies.
 
 ## Invalidation strategies
 
 | Strategy | How | Trade-off |
 |---|---|---|
 | **TTL-only** | Set TTL; let it expire | Simple. Reads serve stale data for up to TTL after writes. Pick TTL = max tolerable staleness. |
-| **Write-through** | Write to DB and cache atomically | Cache and DB in sync (mostly). Two writes per update; cache write can fail and leave inconsistency. |
+| **Write-through** | Write to DB, then cache, on every update | Usually in sync, but the two writes are not atomic: either can fail, and concurrent writers can land in different orders. |
 | **Write-back** | Write to cache only; flush to DB later | Fast writes; data loss on cache failure. Rare in correctness-sensitive paths. |
-| **Cache-aside (read-through)** | Read: check cache, miss → DB → populate cache | Default. TTL + invalidate on write covers most cases. |
+| **Cache-aside** | Read: check cache, miss → DB → populate cache | Default. TTL + invalidate on write covers most cases. |
 | **Explicit invalidate** | On write, delete the key (let next read repopulate) | Simple. Risk: between delete and repopulate, a reader populates with stale data from a replica (the next pattern fixes). |
 | **Write-through + version key** | Bump a version number on write; cache key includes it | Old keys become unreachable, fresh ones populate. No invalidation race. |
 
-**The double-delete pattern (Reddit-famous bug):** Reader fetches stale → writer deletes cache → writer updates DB → reader populates cache with stale data from before. Fix: invalidate *after* the write, then *again* after a short delay (covers the in-flight reader). Or use version keys.
+**The stale-fill race:** a reader misses and loads the old value → a writer updates the DB and deletes the key → the reader stores the old value, which then lives until its TTL. Invalidating after the commit narrows this but does not close it. A second, delayed delete narrows it further. To close it, store a version with the value and refuse to overwrite a newer one, or use versioned keys.
 
 **TTL is your friend even with explicit invalidation.** Belt and suspenders: invalidate explicitly, but keep a TTL as backstop in case an invalidation event is lost.
 
@@ -133,6 +133,7 @@ Fixes:
 ## Cache key design
 
 - **Include every dimension that varies the result.** `user_profile:{user_id}:{locale}:{plan_tier}` if any of those changes the answer. Missing a dimension = serving wrong data.
+- **Include the tenant and anything that affects authorization.** Otherwise one customer can be served another's data. Check permission on a cache hit just as on a miss.
 - **Namespace by version.** `v3:user_profile:{user_id}`. Bump the prefix when the schema or computation changes — old keys age out via TTL; you don't need a sweep.
 - **Hash long keys** to avoid hitting the cache's key-length limit, but log the original for debuggability.
 - **Don't put PII / secrets in keys.** Keys are visible in Redis `KEYS`, in logs, in dumps.
@@ -141,8 +142,8 @@ Fixes:
 
 Every in-process cache has a max size and an eviction policy. Unbounded `dict[user_id] = profile` is an OOM under enumeration or one bad bot.
 
-- LRU (most common), LFU, ARC, TinyLFU (Caffeine-style, best hit rate under skewed access).
-- Monitor: hit rate, eviction rate, current size. A 100% hit rate with high eviction = the cache is too small.
+- LRU is a good default. Frequency-aware policies such as TinyLFU do better under skewed access or scans.
+- Monitor: hit rate, eviction rate, current size. High eviction with a falling hit rate = the cache is too small.
 
 ## Observability for caches
 
@@ -161,7 +162,7 @@ A cache without these metrics is a black box. The first sign of a bug is "the DB
 - Cache around a query with no measured hit rate — the cache may be a pessimization. 🟢 (perf)
 - No stampede protection on a hot key — DB falls over on first cache miss after a deploy. 🔴 (scale)
 - Synchronized TTLs (no jitter) — fleet-wide stampede every TTL period. 🔴 (scale)
-- Invalidation by delete only, with no version key, on a read-heavy keyspace — double-delete race. 🟡 (correctness)
+- Invalidation by delete only, with no version check or TTL backstop — stale-fill race. 🟡 (correctness)
 - Cache key missing a dimension that varies the result — wrong data served. 🔴 (correctness)
 - Distributed lock per recompute (no singleflight) — adds round-trips on every miss. 🟡 (perf)
 - Unbounded in-process cache — OOM under enumeration. 🔴 (memory)

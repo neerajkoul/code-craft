@@ -1,6 +1,6 @@
 # Concurrency
 
-Open when writing or reviewing code with goroutines, async tasks, channels, locks, worker pools, or anything that can run "at the same time as itself." Complements `SKILL.md`'s *Concurrency* / *Locking* / *Scheduling* subtle-bug sections — this is the design layer: which primitive, why, and how to compose them safely.
+Open when writing or reviewing code with goroutines, async tasks, channels, locks, worker pools, or anything that can run "at the same time as itself." This is the design layer: which primitive, why, and how to compose them safely. Queue-backed work is in `queues.md`; coordination between machines is in `distributed.md`.
 
 ## Primitive choice — locks vs channels vs CAS vs sharding
 
@@ -9,13 +9,35 @@ Open when writing or reviewing code with goroutines, async tasks, channels, lock
 | Mutate one shared structure briefly | Mutex (`sync.Mutex`, `asyncio.Lock`, `Mutex<T>`) |
 | Hand off ownership of data between tasks | Channel (Go), `asyncio.Queue`, MPSC channel (Rust) |
 | Counter / single-cell update | Atomic / CAS (`atomic.AddInt64`, `compare_exchange`) |
-| State partitionable by key | Single-flight per key (no shared mutation at all) |
+| State partitionable by key | One owner per key (no shared mutation at all) |
 | Many readers, occasional writers | `sync.RWMutex`, `RwLock` — but only if measured contention warrants |
 | Coordinate "this many in flight at once" | Semaphore / bounded channel |
 | One thing happens at a time across a process | Mutex |
 | One thing happens at a time across a fleet | Distributed lock + fencing (see `distributed.md`) |
 
-**Default order of preference:** sharding > CAS > channels > mutex. Lower-numbered options eliminate contention; higher-numbered manage it. A mutex is the right tool when nothing simpler works — not the first reach.
+**Default order of preference:**
+
+1. **No sharing.** Immutable data, per-task state merged at the end, or one owner per key.
+2. **Let the datastore serialize it.** Conditional update, unique constraint, atomic increment. Required anyway once there is more than one process.
+3. **A mutex around a short, I/O-free critical section.** Simple and easy to verify.
+4. **Channels or queues** when ownership of work or data really moves between tasks.
+5. **Hand-written lock-free code** only for single counters or flags, or with strong evidence. It is easy to get subtly wrong.
+
+An in-process lock protects nothing once a second replica runs. Ask how many processes execute this code before choosing.
+
+## Races to look for
+
+| Shape | Example | Fix |
+|---|---|---|
+| Check then act | `if not exists: create` | Unique constraint plus upsert |
+| Read, modify, write | `n = get(); set(n + 1)` | Atomic increment, version check, or row lock |
+| Await between read and write | State re-read after `await` is stale, even on one thread | Re-check after the await, or lock per key |
+| Duplicate in-flight work | Two callers miss the cache together | Share one in-flight result per key |
+| Late response wins | An older request finishes after a newer one | Compare a sequence number, or cancel the older |
+| Publish before init | Object visible to others while half built | Build fully, then publish one reference |
+| Close while in use | Resource closed while a task still uses it | Join the users, then close |
+
+Single-threaded event loops remove data races, not logical ones. Every `await` is a point where other code runs.
 
 ## Structured concurrency
 
@@ -30,7 +52,7 @@ async with asyncio.TaskGroup() as tg:
 # raise → siblings cancelled; ExceptionGroup propagated.
 ```
 
-`asyncio.gather(...)` is *not* structured — on first exception, siblings keep running. Use `TaskGroup` (or AnyIO / Trio's `nursery`).
+`asyncio.gather(...)` is *not* structured — on first exception, siblings keep running. Prefer `TaskGroup` (or AnyIO / Trio's `nursery`) when one failure should stop the rest. `gather(..., return_exceptions=True)` is reasonable for independent best-effort work, if you inspect every result.
 
 **Go:** `golang.org/x/sync/errgroup` for the same shape:
 ```go
@@ -55,7 +77,7 @@ A cancelled call must tear down everything it spawned. Required disciplines:
 
 ## Backpressure
 
-Producer faster than consumer + unbounded buffer = OOM with extra steps.
+Producer faster than consumer + unbounded buffer = eventual OOM.
 
 **Patterns:**
 - **Bounded channel / queue.** Producer blocks (or selects on shutdown) when full. `make(chan T, 100)`, `asyncio.Queue(maxsize=100)`. Default in Go's standard channel idiom.
@@ -68,43 +90,45 @@ A `chan T` with no buffer **is** backpressure: producer blocks until a consumer 
 ## Worker pools — bounded fanout
 
 `go func() { handle(item) }()` per item is wrong:
-- Spawn cost × N items = ms of latency overhead.
 - No bound → OOM under burst.
 - No semaphore → downstream sees N concurrent calls.
 - No way to cancel mid-flight.
 
 **Right shape:**
 ```go
-sem := make(chan struct{}, 10)  // 10 concurrent
 g, ctx := errgroup.WithContext(ctx)
+g.SetLimit(10) // g.Go blocks while 10 are running
 for _, item := range items {
-    item := item
-    sem <- struct{}{}
-    g.Go(func() error {
-        defer func() { <-sem }()
-        return handle(ctx, item)
-    })
+    if ctx.Err() != nil {
+        break // a sibling failed; stop starting work
+    }
+    g.Go(func() error { return handle(ctx, item) }) // Go < 1.22: copy item first
 }
 return g.Wait()
 ```
 
-Python:
+Python — a fixed set of workers over a shared iterator, so that neither running work nor waiting tasks grow with the input:
 ```python
-sem = asyncio.Semaphore(10)
-async def bounded(item):
-    async with sem:
-        return await handle(item)
-async with asyncio.TaskGroup() as tg:
-    for item in items:
-        tg.create_task(bounded(item))
+async def run_bounded(items: Iterable[Item], limit: int) -> None:
+    pending = iter(items)
+
+    async def worker() -> None:
+        for item in pending:          # next() has no await, so workers never collide
+            await handle(item)
+
+    async with asyncio.TaskGroup() as tg:
+        for _ in range(limit):
+            tg.create_task(worker())
 ```
 
-Sizing: usually the bottleneck downstream's concurrency. DB pool 20 → semaphore 20 (not 200).
+A semaphore with one task per item also limits *running* work, but still creates every task up front. That is fine for hundreds of items and a memory problem for millions.
+
+Sizing: start from the capacity of the bottleneck downstream, divided by the number of instances and by the other work sharing it. With a pool of 20 connections serving several request types, one request's fanout should use a few of them, not all 20.
 
 ## Mutex hygiene
 
 - **Hold for the smallest scope.** Acquire → mutate local → release. No `await` / network call inside.
-- **`try`/`finally` (Py), `defer` (Go), `using` (C#-like)** to release on exception paths.
+- **Scoped release:** `with` / `async with` (Python), `defer` (Go), `using` or `try`/`finally` (TypeScript), so that error paths release too.
 - **No re-entrant calls into a non-reentrant lock.** `asyncio.Lock` isn't reentrant — locked function called from inside its lock = deadlock.
 - **Sort lock acquisition.** Path A locks `(X, Y)`, path B locks `(Y, X)` → deadlock under crossing traffic. Global ordering or single combined lock.
 - **No `time.sleep` / `await sleep` inside a locked region.** Every waiter parks for that sleep.
@@ -117,11 +141,11 @@ Sizing: usually the bottleneck downstream's concurrency. DB pool 20 → semaphor
 - `bcrypt.hashpw()` / `re.search(huge_pattern, huge_string)` — same.
 - `time.sleep(1)` (sync) — kills the loop. Use `await asyncio.sleep(1)`.
 
-Push CPU work to `loop.run_in_executor(...)` (threads) or `ProcessPoolExecutor` (CPU-bound + Python GIL).
+Use `asyncio.to_thread` for blocking I/O and for native code that releases the GIL. Use a `ProcessPoolExecutor` for pure-Python CPU work, which threads do not speed up.
 
-**ContextVar leaks.** `ContextVar` is per-task. A value set in `request_handler` is visible inside any task it spawns — but *not* inside background tasks that outlive the request. Audit which boundary the value should cross.
+**ContextVar boundaries.** A task copies the current context when it is *created*. Values set earlier are visible inside it, even after the request ends; later changes in the parent, and changes in the child, do not cross. Two consequences: a background task can keep a request's tenant or user long after the request finished, and a long-lived worker created at startup never sees per-request values. Pass such values explicitly with the work item.
 
-**`asyncio.gather` vs `TaskGroup`.** `gather` masks errors (when `return_exceptions=True`); leaves siblings running on exception (when `False`). Both wrong as defaults. `TaskGroup` is the structured replacement (3.11+).
+**Lost tasks.** The event loop keeps only a weak reference to tasks. A bare `asyncio.create_task(...)` whose result is not stored can be collected mid-run, and its exception goes unnoticed. Keep a reference, and add a done callback that logs failures.
 
 ## Go-specific traps
 
@@ -131,13 +155,13 @@ Push CPU work to `loop.run_in_executor(...)` (threads) or `ProcessPoolExecutor` 
 
 **Closure variable capture in `for` (pre-Go 1.22).** `for _, x := range xs { go fn(&x) }` captures the same `x` slot. Fix: `x := x` shadow inside the loop. Go 1.22+ changed loop semantics; check the project's Go version.
 
-**Map under concurrent access — no error, just corruption.** Single goroutine writes, others read = data race. `sync.Map` (read-mostly) or mutex-wrapped map.
+**Map under concurrent access.** A concurrent write is a data race. The runtime often detects it and aborts the whole process with a fatal error that `recover` cannot catch; undetected, the result is undefined. Use a mutex-wrapped map, or `sync.Map` for read-mostly or disjoint-key use.
 
 ## TS-specific traps
 
 **`Promise.all` masks cancellation.** No abort propagation. Use `Promise.allSettled` if you want all results, or implement abort with `AbortController`.
 
-**Microtask flood.** Awaiting a million promises queues a million microtasks. Batch with `p-limit` / `p-queue` (`p-limit(10)` → 10 concurrent).
+**Unbounded `Promise.all`.** `items.map(async ...)` starts everything immediately. Limit it with `p-limit` / `p-queue`, or a fixed set of workers over a shared iterator.
 
 **`setTimeout` for backpressure** — wrong tool. Use a bounded queue or token bucket.
 
@@ -153,7 +177,9 @@ Trade-off: per-actor mailbox memory; per-actor scheduling overhead. Right at hig
 ## Anti-pattern fingerprints
 
 - `go fn()` with no `ctx` / no errgroup — leak risk. 🟡
-- `asyncio.gather` for fan-out (not `TaskGroup`) — sibling errors hidden. 🟡
+- `asyncio.gather` over an unbounded collection, or with exceptions returned and never inspected. 🟡
+- In-process lock guarding state shared by several replicas. 🔴
+- `create_task` result discarded. 🟡
 - `for { go work(item) }` no semaphore — unbounded fanout. 🔴 (scale)
 - Mutex held across `await` / network call — pool drain. 🔴 (concurrency)
 - `time.sleep` (sync) inside `async def` — event-loop block. 🔴
@@ -165,6 +191,7 @@ Trade-off: per-actor mailbox memory; per-actor scheduling overhead. Right at hig
 
 ## Checklist
 
+- [ ] Number of processes running this code is known, and the chosen primitive covers that.
 - [ ] Concurrent units are structured (TaskGroup / errgroup) — no fire-and-forget unless lifecycle is named.
 - [ ] Cancellation token threads through every hop.
 - [ ] CPU-bound work doesn't run on the event loop.

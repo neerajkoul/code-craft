@@ -12,16 +12,28 @@ Never combine "add new shape" with "remove old shape" in one deploy. Three deplo
 
 Why three deploys: during a rolling deploy, two versions of the app run simultaneously. A migration that the old version doesn't understand crashes old pods; a column drop the new version still references crashes new pods. Expand-migrate-contract keeps both versions compatible at every step.
 
+## Always set a lock timeout
+
+Even an instant change needs a brief exclusive lock. If a long query holds the table, the DDL waits, and *every later query queues behind the DDL*. A harmless `ADD COLUMN` becomes an outage.
+
+```sql
+SET lock_timeout = '2s';   -- give up quickly, then retry with backoff
+ALTER TABLE orders ADD COLUMN note text;
+```
+
+Check for long-running transactions before starting.
+
 ## Common DDL patterns and their traps
 
 ### Adding a column
 
 - **Optional, nullable, no default:** safe and fast on Postgres (≥ 11) — metadata-only change. Safe on MySQL (≥ 8.0 instant ADD COLUMN) for compatible types.
 - **With default:** Postgres ≥ 11 fast (metadata-only); earlier versions rewrite the table. MySQL: depends on storage engine and column type.
-- **NOT NULL with no default:** rewrites the table; locks; old code can't insert (no value for the new column). **Three-step:**
+- **NOT NULL with no default:** fails outright on a Postgres table that has rows, and old code cannot insert. **Instead:**
   1. Add nullable.
-  2. Backfill values; update writes to populate.
-  3. Add `NOT NULL` constraint.
+  2. Deploy code that always writes it, then backfill.
+  3. Postgres ≥ 12: `ADD CONSTRAINT c CHECK (col IS NOT NULL) NOT VALID`, then `VALIDATE CONSTRAINT c`, then `SET NOT NULL` (which uses the validated check instead of scanning under an exclusive lock), then drop the check.
+- **Volatile default** such as `gen_random_uuid()`: still rewrites the table, on every version.
 
 ### Dropping a column
 
@@ -44,7 +56,7 @@ Five+ deploys. Often the rename isn't worth it — leave the old name as a comme
 
 ### Adding an index
 
-- **`CREATE INDEX CONCURRENTLY` (Postgres).** Non-blocking. Required on populated tables. Failure leaves an INVALID index — drop and retry.
+- **`CREATE INDEX CONCURRENTLY` (Postgres).** Does not block writes. Use it on populated tables. It cannot run inside a transaction, so disable the migration tool's wrapping transaction for that file. Failure leaves an INVALID index — drop and retry. `IF NOT EXISTS` will treat that invalid index as present.
 - **`pt-osc` / `gh-ost` (MySQL).** Online schema change tools that build the index on a shadow table. Standard at scale.
 - **Lock-blocking `CREATE INDEX`** on a large table can stop writes for minutes. Almost always wrong in production.
 - **Validate the plan changes.** A new index doesn't help unless the query planner uses it. `EXPLAIN ANALYZE` before and after; pin the plan in CI if it matters.
@@ -52,7 +64,7 @@ Five+ deploys. Often the rename isn't worth it — leave the old name as a comme
 ### Adding a foreign key
 
 - `ALTER TABLE ... ADD FOREIGN KEY ... NOT VALID` (Postgres) — accepts new rows; doesn't scan existing.
-- `ALTER TABLE ... VALIDATE CONSTRAINT` — separate step, doesn't take an exclusive lock on the referenced table.
+- `ALTER TABLE ... VALIDATE CONSTRAINT` — separate transaction; scans while reads and writes continue.
 - Done in two steps, FKs are safe on large tables. In one step, they lock for the duration of the scan.
 
 ### Tightening a check constraint
@@ -61,33 +73,28 @@ Same `NOT VALID` → `VALIDATE` pattern as FKs.
 
 ### Changing a column type
 
-Always a full rewrite. Pattern: add new column with new type, dual-write, backfill, switch reads, drop old. Same five-step as rename.
+Usually a full rewrite under an exclusive lock. A few changes are metadata-only, such as widening `varchar(n)` or `varchar` to `text` in Postgres; check your version. Otherwise add a column with the new type, dual-write, backfill, switch reads, drop the old one, as for a rename.
 
 ## Backfills — make them safe
 
-A naive `UPDATE big_table SET new_col = ...` locks the whole table.
+A naive `UPDATE big_table SET new_col = ...` locks every row it touches until it commits, bloats the table and floods replication.
 
-**Right shape:** batch, throttle, observable.
+**Right shape:** small batches, each in its own transaction, throttled, resumable, observable. Run it from application code. A loop inside one `DO` block is still a single transaction unless it commits explicitly.
 
 ```sql
-DO $$
-DECLARE
-  last_id BIGINT := 0;
-  batch_size INT := 10000;
-BEGIN
-  LOOP
-    UPDATE big_table
-      SET new_col = compute(old_col)
-      WHERE id > last_id AND id <= last_id + batch_size
-        AND new_col IS NULL;
-    EXIT WHEN NOT FOUND;
-    last_id := last_id + batch_size;
-    PERFORM pg_sleep(0.1);  -- throttle
-  END LOOP;
-END $$;
+-- One batch. The caller commits, saves last_id, checks replica lag, then repeats until scanned = 0.
+WITH batch AS (
+  SELECT id FROM big_table WHERE id > $1 ORDER BY id LIMIT 1000
+), updated AS (
+  UPDATE big_table t SET new_col = compute(t.old_col)
+    FROM batch b WHERE t.id = b.id AND t.new_col IS NULL
+)
+SELECT max(id) AS last_id, count(*) AS scanned FROM batch;
 ```
 
-Better: run from application code, not psql. Reasons:
+Advance by the ids actually read. Stepping by a fixed id range and stopping at the first empty batch ends early at any gap. Save progress after the commit; repeating a batch is harmless because of `new_col IS NULL`.
+
+Why application code:
 - Observable: metrics on rows/sec, errors, ETA.
 - Resumable: persist the cursor; restart picks up.
 - Throttleable: react to replication lag / load (slow down when behind).
@@ -111,7 +118,7 @@ For Postgres: **`pg_repack`** for rebuilding tables; built-in `CREATE INDEX CONC
 
 - **Tool per language.** Liquibase / Flyway (JVM), Alembic (Python), `golang-migrate` / `goose` (Go), Drizzle / Prisma migrate (TS), Diesel (Rust).
 - **Reversible where feasible.** Every migration has an `up` and a `down`. Drops and rewrites often can't be reversed losslessly — accept that and document.
-- **Idempotent.** `CREATE TABLE IF NOT EXISTS`; `ADD COLUMN IF NOT EXISTS`. A migration that crashes halfway should re-run cleanly.
+- **Safe to re-run after a crash.** Where DDL is transactional (Postgres), let the transaction do this. Elsewhere, and for concurrent index builds, make each step detect earlier partial work. `IF NOT EXISTS` checks only the name: it silently accepts an object with the wrong definition.
 - **Versioned and ordered.** Timestamp-prefixed file names; the tool tracks applied state in a `schema_migrations` table.
 - **Reviewed like code.** The PR description includes: what the migration does, lock implications, expected duration on the largest table, rollback plan.
 
@@ -134,7 +141,8 @@ Before merging:
 
 ## Anti-patterns
 
-- `ALTER TABLE ... ADD COLUMN NOT NULL DEFAULT ...` on a multi-million-row table in Postgres < 11 — table rewrite + exclusive lock. 🔴
+- `ALTER TABLE` on a busy table with no `lock_timeout` — queues all traffic behind it. 🔴 (scale)
+- Adding a column with a volatile default on a large table — table rewrite + exclusive lock. 🔴
 - `CREATE INDEX` without `CONCURRENTLY` on a populated Postgres table — blocks writes. 🔴 (scale)
 - Drop the column in the same deploy as the code that stops using it — old pods crash mid-rollout. 🔴
 - Rename in one shot — old or new code breaks during rollout. 🔴
@@ -148,6 +156,7 @@ Before merging:
 
 - [ ] Expand → migrate → contract: which step is this PR? Other steps planned / scheduled.
 - [ ] Lock analysis documented for the DB version in use.
+- [ ] `lock_timeout` set, with retry.
 - [ ] Estimated duration on production-sized table.
 - [ ] `CREATE INDEX CONCURRENTLY` / `NOT VALID` + `VALIDATE` / online-schema-change tool used where applicable.
 - [ ] Backfill plan: batched, throttled, observable, resumable.

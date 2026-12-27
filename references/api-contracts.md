@@ -11,8 +11,8 @@ Open when adding, modifying, or removing any externally-visible interface: REST 
 | Add a *required* field to a request | **Yes** |
 | Remove a field from a response | **Yes** |
 | Rename a field (even with alias) | **Yes** to old clients |
-| Tighten a type (`string` → `enum`, `int` → `uint`) | **Yes** |
-| Loosen a type | Compatible *forward*, **breaking backward** for parsers that validate |
+| Tighten a type (`string` → `enum`, `int` → `uint`) | **Yes** on requests; usually safe on responses |
+| Loosen a type | Safe on requests; **breaking** on responses, where clients may receive values they do not expect |
 | Add a value to an enum | **Yes** unless clients handle unknown |
 | Change semantics of an existing field | **Yes** (worst kind — silent) |
 | Change error envelope / error codes | **Yes** |
@@ -54,7 +54,7 @@ A deprecation that isn't communicated is a future incident.
 - **Per-caller email / in-app banner** for known callers.
 - **Usage dashboard** with caller breakdown — name and shame (or contact) before sunset.
 - **Window: 6–12 months minimum** for public APIs. Shorter is hostile; longer is acceptable if usage is non-zero.
-- **Soft-throttle before removal.** Slow the deprecated path (artificial 1-3s latency) for two weeks before sunset to surface holdouts.
+- **Announce brownouts before removal.** Short, scheduled periods in which the old endpoint returns an error surface callers who ignored every notice, while the old path can still be restored.
 
 Never silent-remove. Never "but no one's using it" without a query that proves it.
 
@@ -82,14 +82,26 @@ Errors are part of the contract, not an afterthought.
 - **Envelope is stable.** `{"error": {"code": "string", "message": "string", "details": {...}}}` shape doesn't change across versions. Adding `details` keys is fine; renaming `error` to `err` is breaking.
 - **Codes are an enum.** `INVALID_INPUT`, `NOT_FOUND`, `RATE_LIMITED`, `UPSTREAM_TIMEOUT`. Document each. Callers branch on these — not on the message text.
 - **HTTP status matches code.** Don't return `200 {"error": ...}` — pre-2010 mistake. 4xx for client, 5xx for server.
+- **Say whether retrying can help**, through the status, the code or `Retry-After`.
 - **Trace id in every error response.** `{"error": {..., "trace_id": "..."}}`. Support requests trace back fast.
 - **No leaking secrets / stack traces in production errors.** A 500 includes a trace id, not the SQL it failed on.
+
+## Limits and long operations
+
+Unbounded endpoints are a contract problem too, because adding a limit later breaks callers.
+
+- Paginate every collection from day one, with a maximum page size enforced by the server and an opaque cursor.
+- Publish size and rate limits.
+- Accept an idempotency key on every create or charge operation (`distributed.md`).
+- For work longer than a few seconds, return 202 with an operation resource to poll, or send a webhook.
+- For partial updates, distinguish a missing field from an explicit null. Use a version or `ETag` precondition to prevent lost updates.
 
 ## Webhooks — outgoing event contracts
 
 Same backward-compat rules apply, with extras specific to delivery:
 
-- **Sign every webhook.** HMAC-SHA256 of `timestamp + body` with a per-tenant secret. Include the timestamp in the header.
+- **Sign every webhook.** HMAC-SHA256 over `timestamp + "." + raw body` with a per-tenant secret. Include the timestamp in the header. Receivers must verify the raw bytes, before any JSON parsing, using a constant-time comparison.
+- **Treat receiver URLs as untrusted.** They are a direct route to SSRF (`security.md`).
 - **Receivers must verify signature and reject stale timestamps** (5-minute window). Standard pattern; document it loudly.
 - **Idempotency: every event carries an `event_id`** receivers dedup on. See `distributed.md` → idempotency / inbox.
 - **Retry policy is part of the contract.** "Up to 7 attempts over 24 hours with exponential backoff" — write it down so receivers know what to handle.

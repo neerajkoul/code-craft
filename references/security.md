@@ -1,102 +1,145 @@
 # Security
 
-Open when the task touches authentication, authorization, secrets, untrusted input, dependencies, or anything network-exposed. Security is a design concern, not a final pass.
+Open when code touches untrusted input, authentication, authorization, secrets, tenant data, files, outbound URLs, dependencies, or model and tool output. Security is a design input, not a final pass.
 
-## Threat modeling at design time
+## Threat model in five minutes
 
-Five minutes of conscious thought before code. Ask, in order:
+1. **What is worth attacking?** Data, money, credentials, compute, reputation.
+2. **Which inputs can an attacker influence?** Include headers, filenames, webhook bodies, stored data written by other users, and text a model reads.
+3. **What is the worst outcome** if each of those inputs is hostile?
+4. **What stops it?** Name the control and where it runs. "The frontend validates it" is not a control.
+5. **What if that control fails?** Look for a second layer.
 
-1. **What does this code do?** State plainly.
-2. **What are the inputs?** Where from? Which can an attacker control?
-3. **What does it produce or modify?** Worst case if an attacker controls the inputs?
-4. **What sensitive data does it touch?** Read/write? Logged?
-5. **What dependencies?** Network, filesystem, environment, packages — each an attack vector.
+Example, a CSV upload endpoint. Size: exhaustion, so cap while streaming. Rows and columns: cap both. Filename: path traversal, so generate the storage name. Content type: a claim, so check the content. Cell values: parameterize inserts, escape on display, and neutralize leading `=`, `+`, `-`, `@` when exporting to spreadsheets. Ownership: attach the tenant from the session, not from the form.
 
-Worked example — endpoint accepting a user-uploaded CSV inserted into a DB. Input: multipart upload, attacker-controlled. Risks: size (DoS), content (CSV injection in spreadsheet apps, SQL injection via row contents, malformed encoding crashing the parser), filename (path traversal), MIME type (claimed-CSV-actually-binary). Output: rows in `user_upload` — injection if templated into SQL anywhere, XSS if displayed unescaped. Dependencies: CSV parser, DB driver, multipart parser — each a CVE candidate. The five-minute thought changes the code: max upload size, streaming CSV reader to bound memory, row/column count validation, parameterized inserts, system-generated filename, escape on display.
+## Input
 
-## The checklist — paranoid by default
+- Parse into a typed schema at the boundary. Reject unknown fields on requests that change state, to prevent setting `role` or `tenant_id` by adding a key.
+- Bound size, length, count, nesting depth and decompressed size.
+- Prefer allowlists. A blocklist is a list of the attacks you thought of.
+- Validate again when data crosses into a new interpreter. Safe as JSON does not mean safe in SQL, a shell or HTML.
 
-### Input handling
+## Injection
 
-- **Validate before use.** Schema (pydantic / Go struct + validator) and reject mismatches. Type, length, range, allowed-character set.
-- **Bound everything with a size.** Max upload size, array length, string length, nesting depth. Unbounded input = DoS waiting.
-- **Distrust filenames.** Never use an uploaded filename as a path. System-side identifier; store the original separately, escape on output.
-- **Distrust MIME types / Content-Type.** Claims, not facts. Sniff the content if the type matters.
+The cause is always the same: data reaching an interpreter as code. The fix is always the same: keep them in separate channels.
 
-### SQL and other injection
+| Interpreter | Safe approach |
+|---|---|
+| SQL | Bound parameters. For identifiers and sort order, map input to a fixed list of names. |
+| Shell | Avoid it. Run the program with an argument list, and use `--` before untrusted values. |
+| HTML | Auto-escaping templates; a maintained sanitizer if rich text is required; a content security policy as backup. |
+| File paths | Generate names. Otherwise resolve the full path, following links, and verify that it is still inside the base directory. |
+| Templates, expressions, `eval` | Never build them from user input. |
+| Deserializers | Plain data formats only. Native object formats (pickle, unsafe YAML loading, Java serialization) execute code. |
+| Log lines, headers | Structured encoders; reject CR and LF. |
 
-- **Parameterized queries always.** No string concatenation into SQL. The driver handles escaping; don't re-implement it.
-- **Same for shell, LDAP, XPath, NoSQL.** User input interpolated into a command-shaped string is wrong.
-- **Same for HTML, XML, JSON output.** Escape-by-default templating or manual escape on output. Never `f"<div>{user_input}</div>"`.
+## Authorization
 
-### Secrets
+Broken access control is among the most common serious web vulnerabilities, and scanners rarely find it.
 
-- **Never in code, logs, or error messages.** Env vars at startup, or a secrets manager.
-- **Never in URLs.** URLs are logged in proxies, browser history, CDN logs — a token in a query parameter is a token in a hundred logs you don't own.
-- **Never in version control.** Pre-commit hooks (`gitleaks`, `detect-secrets`) for the obvious; review for the subtle.
-- **Rotate.** A secret you cannot rotate will eventually leak.
+- Authentication says who. Authorization says whether *this* identity may do *this* action on *this* object. Check the last part on every request, including reads, lists, exports, bulk operations and background jobs.
+- Put ownership in the query, so that it cannot be forgotten afterwards:
 
-### Authentication and authorization
+```sql
+SELECT ... FROM invoices WHERE id = $1 AND tenant_id = $2;   -- $2 from the session, never the request
+```
 
-- **Authenticate before authorizing.** "Who is this?" before "what may they do?" — confusing the two is how privilege escalation happens.
-- **Authorize on every request**, not just the first. A session that authorizes once and trusts itself escalates trivially.
-- **Default deny.** New endpoints / resources / actions default to no access.
-- **Constant-time token comparison.** `secrets.compare_digest` (Py) / `subtle.ConstantTimeCompare` (Go). `==` leaks timing.
+- Default to deny. A new route should fail closed until a rule is written.
+- Check object references inside the body as well: a `project_id` in a payload needs the same check as one in the path.
+- Return the same response for "does not exist" and "not yours" where existence is sensitive.
+- Enforce in the service that owns the data, not only at the gateway or in the UI.
 
-### Logging
+### Multi-tenancy
 
-- **Enough to debug, not enough to leak.** User ids, request ids, error types — yes. Passwords, tokens, full bodies — no.
-- **Structured (JSON) logs.** Free-form text drifts and becomes un-grep-able.
-- **Wary of logging exceptions verbatim** — some include the offending input; if it contained a secret, it's in the logs now.
+Tenant scope must hold in every store and side channel: SQL, cache keys, search indexes, object storage paths, queues, logs, exports, and file URLs. Enforce it centrally (a scoped repository or row-level security) instead of trusting each query. With connection pooling, set the tenant per transaction so that it cannot leak to the next user of the connection. Test with two tenants.
 
-### Network
+## Sessions, passwords and tokens
 
-- **Verify certificates.** No `verify=False` (httpx/requests), no `InsecureSkipVerify: true` (Go). A legitimate skip (self-signed dev) goes behind a flag, loudly.
-- **Pin certificates** for high-stakes upstreams when feasible.
+- Use a maintained library or identity provider. Do not design your own protocol.
+- Store passwords with a memory-hard hash such as Argon2id, or scrypt or bcrypt, with parameters tuned to your hardware.
+- Generate tokens from a cryptographically secure source with at least 128 bits. Store only a hash of long-lived ones.
+- Compare secrets with a constant-time function.
+- For signed tokens, fix the accepted algorithm, and verify signature, issuer, audience and expiry. Plan for revocation.
+- Browser sessions: cookies with `HttpOnly`, `Secure` and `SameSite`, plus CSRF protection for state-changing requests. Issue a new session id at login.
+- Rate-limit login, reset, code verification and anything expensive, by account as well as by address.
 
-### Concurrency
+## Cryptography
 
-- **Race conditions are security bugs.** Check-then-act on shared state without locking = TOCTOU. Transactions or locks around state changes.
-- **Idempotency for retries.** Duplicate retry must not produce a duplicate side effect — idempotency keys on writes.
+- Use high-level library functions with authenticated encryption. Never reuse a nonce with the same key.
+- Do not use MD5 or SHA-1 where an attacker matters, or ECB mode, or a hash where a MAC is needed.
+- Keep a key identifier with the data so that keys can be rotated.
+- Do not disable certificate verification. If a development setup truly needs it, make it impossible to enable in production.
 
-## Dependency hygiene
+## Outbound requests from user input (SSRF)
 
-Dependencies are the largest attack surface — most exploits target a transitive dependency, not your code.
+If a user can influence a URL that your server fetches, they can reach whatever your server can, including internal services and cloud metadata endpoints.
 
-### Pin versions
+- Prefer an allowlist of hosts. Permit only the schemes and ports you need.
+- For arbitrary URLs: resolve the name, reject private, loopback, link-local and other reserved ranges in IPv4 and IPv6, and connect to the address you checked. Checking the name and then letting the client resolve it again can be bypassed.
+- Disable redirects, or apply every check to each hop.
+- Bound time and response size, and do not return raw responses or errors to the caller.
+- Enforce the same rule with network egress controls.
 
-- **Python:** exact versions in `requirements.txt`, or a committed `poetry.lock` / `uv.lock` / `pdm.lock`. Never `>=` for production.
-- **Go:** `go.sum` committed (automatic); `go.mod` pins minor versions; `go mod tidy` keeps it honest.
+## Secrets
 
-### Scan in CI
+- Never in source, images, URLs, logs, error messages, client bundles, analytics or model prompts.
+- Load from a secret manager or injected files or environment. Use short-lived, narrowly scoped credentials.
+- Assume that anything committed is compromised. Rotate it; deleting the line does not help.
+- Run a secret scanner before commit and in CI.
 
-Every push to main / PR runs a scanner; build fails above the severity threshold (typically high/critical); lower findings get a triage issue.
+## Races are security bugs
 
-- **Python:** `pip-audit --strict` (PyPA, OSV database) or `safety`. CI + locally before a PR.
-- **Go:** `govulncheck ./...` — checks whether your code actually *reaches* the vulnerable function; fewer false positives than version-based scanners.
+Coupon redemption, balance checks, quotas and one-time tokens are all check-then-act. An attacker will send fifty requests at once. Consume atomically: `UPDATE ... WHERE used_at IS NULL`, then check the row count.
 
-### Review what gets pulled in
+## Applications built on language models
 
-Before adding a direct dependency: check the transitive footprint (`pip install --dry-run` / `go mod why`); check maintenance state (last commit, open issues, maintainer count — one maintainer, two years silent = supply-chain risk); consider whether 30 lines of your own code beats a 30-MB transitive tree.
+- Everything the model reads can carry instructions: web pages, documents, emails, tickets, tool results. Everything it writes is untrusted input to the next component.
+- Prompt wording is not a security boundary. Enforce permissions in the tool, using the *end user's* identity, not a powerful service account.
+- Treat as high risk any agent that combines private data, untrusted content and a way to send data out. Remove one of the three, or require approval.
+- Validate tool arguments against a schema, and check authorization as for any API call.
+- Require confirmation for actions that are irreversible, cost money, or are visible to others.
+- Do not run generated code, SQL or shell commands outside a sandbox with limits on time, memory, files and network.
+- Escape model output before rendering. A markdown image URL can carry data out.
+- Limit tokens, steps and spend per user and per run. Loops are both a bug and an attack.
 
-### Update on a schedule
+## Dependencies and build
 
-Renovate/Dependabot PRs, triaged weekly. Security-flagged updates merge immediately; routine minor bumps batch.
+- Commit lockfiles, and install from them in CI.
+- Scan for known vulnerabilities, and triage by whether the vulnerable code is reachable.
+- Before adding a package, verify the exact name: typosquats exist, and suggested package names may not. Check maintenance and transitive size.
+- Pin CI actions and base images to immutable versions. Give CI tokens minimal rights, and do not expose secrets to builds of untrusted forks.
 
-## When you find a vulnerability
+## Errors and privacy
 
-In your code: (1) confirm the exploit path is reachable and what triggers it; (2) patch in private — don't telegraph via public commit log; (3) deploy; (4) rotate credentials if anything could have been exposed; (5) post-mortem: what allowed this, what process change prevents the next.
+- Give callers a stable code and a trace id. Keep stack traces, queries and internal hostnames in the logs.
+- Fail closed: if the authorization check errors, deny.
+- Collect less, keep it for less time, and make sure deletion reaches caches, indexes, exports and logs.
 
-In a dependency: (1) upgrade if a fix exists — test, deploy; (2) no fix → mitigate at your layer (input validation, capability removal, feature flag), document it; (3) track upstream, upgrade when fixed, remove the mitigation.
+## If you find a vulnerability
 
-## Checklist before declaring code "ready"
+Confirm that it is reachable, and report it to the user privately and plainly, without putting exploit details in public commits or issues. Fix the class, not just the instance. Rotate anything that may have been exposed, and check logs for earlier use.
 
-- [ ] All inputs validated and bounded.
-- [ ] All SQL/shell/LDAP/etc. parameterized.
-- [ ] No secrets in code, logs, URLs, error messages, or version control.
-- [ ] Authentication on every request; authorization re-checked on every authorized action.
-- [ ] All output to HTML/JSON/XML escaped by the templating library.
-- [ ] Cryptographic comparisons constant-time.
-- [ ] Certificates verified on every external call.
-- [ ] Dependency scanner passes with no high-or-critical findings.
-- [ ] Pre-commit secret-detection hook installed.
+## Fingerprints
+
+- Query, command, path or markup built by string concatenation. 🔴
+- Object loaded by id with no ownership or tenant condition. 🔴
+- Tenant, user or role taken from the request body. 🔴
+- Certificate verification disabled. 🔴
+- Unsafe deserialization of external data. 🔴
+- Server-side fetch of a user-supplied URL without address checks. 🔴
+- `==` on secrets, or a general-purpose random source for tokens. 🔴
+- Secret in a log, URL or error. 🔴
+- Webhook accepted without signature and timestamp checks. 🔴
+- Model output executed, or rendered unescaped. 🔴
+- Wildcard CORS origin reflected together with credentials. 🔴
+- Expensive or login endpoint with no rate limit. 🟡
+
+## Checklist
+
+- [ ] Every untrusted input is identified, parsed and bounded.
+- [ ] Authorization is checked per object and per action, with a cross-tenant test.
+- [ ] No interpreter receives concatenated input.
+- [ ] Outbound destinations are constrained.
+- [ ] Secrets are absent from code, logs, URLs and prompts, and can be rotated.
+- [ ] One-time and limited resources are consumed atomically.
+- [ ] New dependencies are verified, locked and scanned.
