@@ -1,6 +1,6 @@
 # TDD workflow
 
-Open when writing new code or adding behavior to existing code. Same discipline in Python and Go; tooling in `python.md` / `golang.md`.
+Open when writing new code, changing behavior, or judging whether tests are adequate. Tooling is in the language references. Match the repository's existing test style and framework.
 
 ## The loop
 
@@ -86,3 +86,29 @@ Coverage trending down is a signal to investigate, not a number to chase — a P
 - **One-off scripts** run once and deleted.
 
 The default is TDD. These are exceptions, not loopholes.
+
+## Tests that catch the hard bugs
+
+Example-based tests rarely find concurrency, failure or scale defects. Choose by risk:
+
+| Risk | Test |
+|---|---|
+| Race | Start N callers at a barrier, assert the invariant afterwards, repeat many times. Run the race detector where there is one. |
+| Duplicate delivery | Handle the same message twice, in sequence and concurrently. Assert one effect. |
+| Crash midway | Inject a failure after each side effect, re-run, and assert the final state is correct. |
+| Slow dependency | A fake that never answers. Assert the call returns by its deadline and releases its resources. |
+| Cancellation | Cancel halfway. Assert no leaked tasks, locks or connections. |
+| N+1 queries | Count queries with 1 item and with 20. The number must not change. |
+| Tenant isolation | Request tenant B's resource as tenant A, for every endpoint and method. |
+| Parsers, encoders, arithmetic | Property-based: round trips, ordering, conservation of totals, against generated input. |
+| Untrusted input | Fuzzing. |
+| Compatibility | New code reads data and messages written by the old version, and the reverse. |
+
+Control concurrency with barriers, events and fake clocks. A test that relies on `sleep` is either slow or flaky, usually both.
+
+## Do not game the tests
+
+- Never delete, skip or loosen a failing test to get a green run. If the test is wrong, say why and correct it as a visible change.
+- Do not special-case the inputs that tests use.
+- Do not mock the thing under test, or assert only that a mock was called.
+- To check that a test works, break the code on purpose and watch it fail.

@@ -10,14 +10,14 @@ Open for any non-trivial coding task. These govern *how* to engage with the user
 
 ### State assumptions explicitly
 
-Before writing code, name the non-obvious assumptions: what inputs the code expects and from where; caller's responsibility vs this code's; what "done" means; what's out of scope. If any assumption is uncertain, ask — a 30-second clarification beats 30 minutes of building the wrong thing.
+Before writing code, name the non-obvious assumptions: what inputs the code expects and from where; caller's responsibility vs this code's; what "done" means; what's out of scope. If a wrong assumption would waste the work, ask. Otherwise state it and continue; do not stop for things you can look up or that are cheap to change.
 
 Example shape — "Add validation to the signup endpoint":
 > Assumptions: "validation" = input shape/format checks (email well-formed, password length), not business rules (email unique in DB); failures return HTTP 400 with a structured body; existing handler structure stays. If any is wrong, say which.
 
 ### Present multiple interpretations when they exist
 
-Two or more plausible meanings → name them, ask which. Don't pick silently. Example — "Make the cache TTL configurable": per-instance (small change) vs per-entry (touches the storage layer). Which?
+Two or more plausible meanings with different consequences → name them, recommend one, and ask. If the difference is small, pick and say so. Don't pick silently. Example — "Make the cache TTL configurable": per-instance (small change) vs per-entry (touches the storage layer). Which?
 
 ### Push back when a simpler approach exists
 
@@ -25,7 +25,7 @@ If a materially simpler way meets the same need, say so — it's a peer-engineer
 
 ### Stop when confused
 
-Genuinely unclear request / code / intent → name what's unclear and ask. A best-guess on a confused understanding produces subtly wrong code. Example — "Fix the bug in the worker": which worker, which bug? Point to the failure (log, stack trace, repro) or the file.
+Genuinely unclear request / code / intent → look first: the code, tests, history and logs often settle it. If they do not, and the answers would lead to materially different work, name what's unclear and ask. When running unattended, take the most reversible interpretation and state it prominently. A best-guess on a confused understanding produces subtly wrong code. Example — "Fix the bug in the worker": which worker, which bug? Point to the failure (log, stack trace, repro) or the file.
 
 ## 2. Surgical changes
 
@@ -97,7 +97,7 @@ Strong criteria (concrete, runnable, binary) let the loop run independently. Wea
 
 ## How these relate to the rest of the skill
 
-Engagement principles fire **first** — before code. Core principles (`SKILL.md`) govern the code once writing starts; language refs give idioms; TDD ref governs the test-first loop; resilience and security refs govern dependency and trust-boundary concerns. Without engagement, the rest of the skill applies to the wrong problem.
+Engagement comes first. `SKILL.md` governs the code once writing starts, and the topic references add depth. Without engagement, the rest is applied to the wrong problem.
 
 ## Checklist before starting
 
@@ -109,4 +109,4 @@ Engagement principles fire **first** — before code. Core principles (`SKILL.md
 - [ ] Multi-step: plan with a check per step?
 - [ ] Every diff line traces to the request — no drive-by refactoring?
 
-Any "no" → pause before writing.
+Any "no" → resolve it before writing.

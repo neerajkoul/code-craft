@@ -1,10 +1,10 @@
 # Performance
 
-Open when touching a hot path, when a service hits a latency/throughput SLO, when a benchmark regresses, or when reviewing a diff motivated by "make it faster." Complements the `Runtime optimization`, `CPU & memory budget`, and `Memory` sections in `SKILL.md`: those say *what shapes are wrong*; this says *how to find what's actually costing you*.
+Open when touching a hot path, when a service hits a latency/throughput SLO, when a benchmark regresses, or when reviewing a diff motivated by "make it faster." This says *how to find what is actually costing you*; `cpu.md` and `memory.md` say which shapes are wrong and how to fix them.
 
 ## The iron rule
 
-**No optimization without a measurement.** A function at the top of a flamegraph is engineering; a `for` loop that "feels slow" is folklore. No before-and-after number = theatre. This holds even for "obviously" faster changes:
+**No optimization without a measurement.** A function at the top of a flamegraph is engineering; a `for` loop that "feels slow" is folklore. No before-and-after number means no performance claim. (Avoiding obvious waste such as an N+1 query needs no benchmark; claiming a speedup does.) This holds even for "obviously" faster changes:
 
 1. **The bottleneck is rarely where you think.** The suspect costs 2%; the surprise hot spot is a forgotten logging call.
 2. **Optimizations have hidden costs.** Faster algorithms that allocate more, break vectorization, or hurt cache locality can lose in production despite winning the micro-benchmark.
@@ -82,7 +82,7 @@ Don't when: not on the hot path (pretty code at 0.01% is finished); the optimiza
 - **`numpy` for a 10-element array.** Setup cost dominates; plain Python wins on tiny inputs.
 - **Manual inlining "to skip the call."** Interpreters/compilers inline hot calls; manual inlining hurts readability.
 - **`StringBuilder` / `bytes.Buffer` for two concatenations.** Overhead exceeds savings until ~10+.
-- **`reflect` "carefully" in a Go hot path.** ~10× slower than direct access; codegen the marshaler.
+- **`reflect` "carefully" in a Go hot path.** Much slower than direct access; generate the marshaler.
 - **Caching pure functions without a hit-rate measurement.** Fast function + low hit rate = the cache is a pessimization.
 
 ## System-level perf
@@ -91,7 +91,7 @@ Most production latency lives outside the hot loop:
 
 - **Connection pool sizing.** Too small → serial bottleneck; too large → idle conns eat the upstream's slots. Sizing math in `resilience.md`. The wrong pool size is a bigger latency lever than any code change.
 - **Queue depth and back-pressure.** A queue is buffered latency; unbounded queue = unbounded p99. Bound it and decide the full-queue behavior (drop, 429, slow producer).
-- **Fanout and join.** N parallel sub-requests are bounded by the slowest: p50 of the slowest of 10 ≈ p99 of any one. Timeouts or hedged requests to bound the tail.
+- **Fanout and join.** N parallel sub-requests finish with the slowest. With 10 calls, about 10% of requests hit at least one call slower than its p99; with 100 calls, about 63% do. Reduce fanout, set per-call deadlines, accept partial results, or hedge idempotent reads within a small budget.
 - **Cache locality.** Sequential beats random access 10–100×. SoA vs AoS matters in tight loops over many items.
 - **Serialization cost.** JSON parse/serialize routinely dominates request CPU. Profile before assuming the "real work" is the cost center; msgpack/protobuf/simdjson often pay off at the boundary.
 - **GC pressure.** Allocation per request × QPS = GC frequency. Pool/reuse on long-lived workers. Go: `GOGC`, `runtime/debug.SetMemoryLimit`. Python: fragmentation on long-running processes — recycle workers.
@@ -101,18 +101,17 @@ Most production latency lives outside the hot loop:
 ### Python
 - **The GIL.** CPU-bound work doesn't parallelize across threads. `multiprocessing` / `ProcessPool` / Rust-C extension. Free-threaded 3.13+ is changing this; default interpreter still has the GIL.
 - **Event-loop blocking.** Sync calls (`time.sleep`, CPU-bound regex, `json.dumps` on a big object) inside `async` block every coroutine. `run_in_executor` / thread pool.
-- **Comprehensions ~30% faster than `for`-append** (no per-call `append` attribute lookup). Comprehensions for builds; `for` for side effects.
-- **`str` concatenation in loops is quadratic.** Accumulate to a list, `"".join()`.
+- **Comprehensions are modestly faster than `for`-append.** Use them for building collections because they are clearer; the speed is a bonus.
+- **`str` concatenation in loops can be quadratic.** CPython sometimes optimizes it in place, but do not rely on that. Accumulate to a list, `"".join()`.
 
 ### Go
 - **Goroutine spawn is cheap, not free** (~µs). One per item in a 1M loop is wrong — worker pools.
 - **Maps allocate.** `make(map[K]V, expectedSize)` avoids growth rehashing.
-- **Interface conversions / reflection.** `interface{}` boxes; generics (1.18+) avoid it; reflection ~10× slower.
-- **Escape analysis.** Pointer returns from short functions force heap allocation. `go build -gcflags="-m"` shows escapes. Large structs by pointer, small by value.
+- **Interface conversions / reflection.** `interface{}` boxes; generics (1.18+) avoid it; reflection is far slower.
+- **Escape analysis.** Returning a pointer to a local usually forces a heap allocation unless the call is inlined. `go build -gcflags="-m"` shows escapes. Large structs by pointer, small by value.
 
 ### TypeScript / Node
 - **Event-loop blocking.** Sync CPU work (big JSON parse, sync crypto/regex) blocks every request. Worker thread or chunk with `setImmediate`.
-- **Promise chain depth.** Each `await` is a microtask; deep chains inflate p99 via scheduling. Flatten.
 - **Hidden library allocations.** `lodash.cloneDeep`, JSON round-trip clones, `Object.assign({}, ...)` in hot paths. Profile first.
 - **React re-renders.** Inline object/array props cause child re-renders. `useMemo`/`useCallback` for hot trees — by Profiler, not guess.
 
@@ -123,6 +122,8 @@ Before reporting a number:
 - [ ] Warm-up run discarded (JIT / cache / pool init).
 - [ ] ≥10 samples; report distribution, not mean alone.
 - [ ] Same machine, load, time of day (or controlled environment).
+- [ ] Load generator is open-loop (fixed arrival rate), so that a stall is not hidden by clients waiting politely.
+- [ ] Input size, distribution and skew resemble production.
 - [ ] No other workloads on the host; disable turbo-boost if available.
 - [ ] Statistical significance: `benchstat` (Go), `pytest-benchmark --benchmark-compare`, or change ≫ noise floor.
 - [ ] Memory measured separately from CPU — many "faster" changes win CPU and lose allocations.

@@ -113,7 +113,7 @@ Same trap as Python and Go's bare `defer`: cleanup runs, failure invisible — r
 - **`try {} finally {}` alone is a smell** — "I want cleanup but don't care about the failure" is almost never true. The pattern fits only when the caller genuinely logs and re-throws, and even there an explicit `catch` makes the intent visible.
 - **Fallible `finally` cleanup**: wrap each fallible call in its own nested try/catch and log. A throwing `finally` masks the primary exception.
 - **`AbortSignal` cleanup belongs in `finally`** — abort the controller regardless of outcome; leaked controllers leak the underlying fetch/timer.
-- **`using` declarations (TS 5.2+) replace try/finally for disposables:** `using lock = await acquireLock(user.id);` — `[Symbol.dispose]()` runs on scope exit, success or throw. Prefer when a `Disposable` exists.
+- **`using` declarations (TS 5.2+) replace try/finally for disposables:** `using file = openSync(...)` or, when release is asynchronous, `await using lock = await acquireLock(user.id);`. Disposal runs on scope exit, success or throw. Prefer when a `Disposable` exists.
 
 ## Validation at boundaries — Zod (or valibot / arktype)
 
@@ -148,16 +148,17 @@ pydantic-settings parallel. Validate `process.env` once at startup; never read i
 
 ```ts
 const ConfigSchema = z.object({
-  CLAW_DATABASE_URL: z.string().url(),                     // required — fail boot
-  CLAW_REDIS_URL: z.string().url(),
-  CLAW_API_KEY: z.string().min(20),                        // secret — never log
-  CLAW_HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
-  CLAW_DB_POOL_MAX: z.coerce.number().int().gte(1).lte(200).default(20),
-  CLAW_MAX_RETRY_ATTEMPTS: z.coerce.number().int().gte(1).lte(10).default(3),
-  CLAW_LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
-  CLAW_ENVIRONMENT: z.enum(["dev", "staging", "prod"]),
-}).strict();
+  APP_DATABASE_URL: z.string().url(),                      // required — fail boot
+  APP_REDIS_URL: z.string().url(),
+  APP_API_KEY: z.string().min(20),                         // secret — never log
+  APP_HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
+  APP_DB_POOL_MAX: z.coerce.number().int().gte(1).lte(200).default(20),
+  APP_MAX_RETRY_ATTEMPTS: z.coerce.number().int().gte(1).lte(10).default(3),
+  APP_LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+  APP_ENVIRONMENT: z.enum(["dev", "staging", "prod"]),
+});   // not .strict(): process.env always holds unrelated keys such as PATH
 
+type Config = Readonly<z.infer<typeof ConfigSchema>>;
 let cached: Config | undefined;
 export function loadConfig(): Config {
   if (cached) return cached;
@@ -171,11 +172,11 @@ export function loadConfig(): Config {
 Discipline:
 
 - **One `ConfigSchema` per process**; sub-services `.extend({...})`.
-- **Service prefix (`CLAW_`)** — otherwise sibling env vars leak in.
-- **`.strict()`** — a `CLAW_DATABASE_URLL` typo fails boot loudly instead of silently defaulting.
+- **Service prefix (`APP_`)** — otherwise sibling env vars leak in.
+- **No default for settings that matter**, so that a typo such as `APP_DATABASE_URLL` fails boot as "missing". To catch typos in optional settings too, filter keys by prefix first and parse those with `.strict()`.
 - **`z.coerce.number()`** — `process.env` is `string | undefined`; without coercion arithmetic silently concatenates.
 - **`Object.freeze`** the cached config; **module-level cache** (per-call loading burns request-path CPU).
-- **No `process.env` outside this module** — positive form of the SKILL.md fingerprint.
+- **No `process.env` outside this module**, so that settings are typed, validated and read once.
 - Richer needs: `envalid` (pre-built `port()`, `host()`, `bool()` validators); `@t3-oss/env-core` (client/server var split — leaking server env into a Next.js bundle is a security bug).
 - Non-env constants stay as `UPPER_SNAKE` `const` exports — don't double-declare on the schema.
 
@@ -187,7 +188,7 @@ Instantiate once at startup and inject. Never `new Pool()` per request.
 // Postgres (pg) — statement_timeout is a session setting so the SERVER
 // kills runaway queries; pg has no per-query timeout of its own.
 export const pgPool = new Pool({
-  connectionString: config.DATABASE_URL,
+  connectionString: config.APP_DATABASE_URL,
   max: 20, idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 2_000, statement_timeout: 5_000,
 });
@@ -205,18 +206,18 @@ const { statusCode, body } = await request(url, {
 // Redis (ioredis) — commandTimeout is critical: without it a stuck
 // connection holds a promise forever. lazyConnect supports the
 // "no startup health checks" rule.
-export const redisClient = new Redis(config.REDIS_URL, {
+export const redisClient = new Redis(config.APP_REDIS_URL, {
   maxRetriesPerRequest: 3, enableReadyCheck: true, lazyConnect: true,
   connectTimeout: 2_000, commandTimeout: 500,
 });
 ```
 
-Avoid `axios` in new code — `fetch` / `undici.request` covers every real use case with no third-party dep and proper streaming.
+Prefer built-in `fetch` / `undici` in new code. In a codebase that already uses `axios`, stay consistent and make sure `timeout` is set; its default is none.
 
 ## Memory and allocation
 
 - **Stream large bodies.** `response.body` is a `ReadableStream` — pipe to a parser; don't `await response.text()` for 100 MB.
-- **Avoid spread on large arrays.** `[...a, ...b]` allocates; hot paths use `a.push(...b)` or `Array.from` with capacity.
+- **Avoid spread on large arrays.** `[...a, ...b]` copies both, and `a.push(...b)` passes every element as an argument, which throws a `RangeError` once `b` is large. Append in a loop.
 - **Reuse buffers.** Accumulate `Buffer[]`, `Buffer.concat(parts, totalLength)` — pass the total to avoid a second scan.
 - **`Map` over `Object`** for high-cardinality dynamic keys — V8 shape transitions slow every access on objects; `Map` is built for it.
 - **Bounded caches.** `lru-cache` with `max:` over a bare `Map` for anything risking unbounded growth.
@@ -242,7 +243,7 @@ V8's JIT relies on objects sharing a hidden class ("shape"). Monomorphic code is
 
 ### Heap sizing and GC tuning
 
-V8's default heap limit (1.4 GB on Node ≤16, 4 GB recent) is much smaller than typical container memory. Two failure modes: `heap out of memory` long before the container OOMs (limit too low — set `--max-old-space-size=<MB>` to ~75% of container memory); GC pauses swamping p99 (raise `--max-semi-space-size=<MB>`, default 16 MB, on allocation-heavy workloads to reduce Scavenge frequency).
+V8's default heap limit depends on the Node version and available memory, and may not match your container. Check it with `v8.getHeapStatistics().heap_size_limit`. Two failure modes: `heap out of memory` long before the container OOMs (limit too low — set `--max-old-space-size=<MB>` to ~75% of container memory, less if you use many Buffers, which live outside the heap); GC pauses swamping p99 (raise `--max-semi-space-size=<MB>`, default 16 MB, on allocation-heavy workloads to reduce Scavenge frequency).
 
 ```bash
 NODE_OPTIONS="--max-old-space-size=3072 --max-semi-space-size=64" node ./main.js
@@ -258,12 +259,14 @@ The most common JS leak: a callback/promise/listener captures the enclosing scop
 // BAD — largeBuffer pinned until the timer fires (or forever if shared).
 setInterval(() => metrics.gauge("buffer_bytes", largeBuffer.length), 1_000);
 
-// GOOD — extract the primitive.
-const size = largeBuffer.length;
-setInterval(() => metrics.gauge("buffer_bytes", size), 1_000);
+// GOOD — build the closure in a scope that never contained the buffer.
+function reportSize(size: number): NodeJS.Timeout {
+  return setInterval(() => metrics.gauge("buffer_bytes", size), 1_000);
+}
+const timer = reportSize(largeBuffer.length);   // and clearInterval(timer) on shutdown
 ```
 
-Same rule for promise chains, event-emitter listeners, async iterators.
+V8 shares one context among all closures created in the same scope, so a variable captured by *any* of them can stay alive through the others. Same rule for promise chains, event-emitter listeners, async iterators.
 
 ## Concurrency
 
@@ -283,12 +286,12 @@ const results = await Promise.all(urls.map((u) => limit(() => fetchOne(u))));
 
 ### Always pass a signal
 
-Every I/O call accepts an `AbortSignal`. Tie it to the request lifecycle, deadline, or parent context; `AbortSignal.any` (Node 20+) is Go's `context.WithCancel` composition:
+Every I/O call accepts an `AbortSignal`. Tie it to the request lifecycle, deadline, or parent context; `AbortSignal.any` (Node 20.3+) combines several sources:
 
 ```ts
 const signal = AbortSignal.any([
   AbortSignal.timeout(REQUEST_DEADLINE_MS),
-  req.raw.signal,           // client disconnect cancels too
+  clientGone.signal,        // AbortController aborted when the response closes early
 ]);
 const res = await fetch(url, { signal });
 for await (const chunk of res.body!) {
@@ -305,7 +308,7 @@ for await (const chunk of res.body!) {
 
 ### Workers
 
-CPU-bound → `worker_threads`. IPC/forking → `child_process`. Don't lean on `cluster` for HTTP load — modern load balancers do it better.
+CPU-bound → `worker_threads`. IPC/forking → `child_process`. For HTTP load, prefer several container replicas to `cluster`.
 
 ## Streaming over regex
 
@@ -397,7 +400,7 @@ Why, not what. One sentence per `//`.
 
 - **`// eslint-disable-next-line <rule> -- <reason>`** — bare disable is a smell; `eslint-comments/require-description` enforces the `--` reason.
 - **`// @ts-expect-error <reason>` over `// @ts-ignore`** — `expect-error` fails when the error disappears; `ignore` rots.
-- **`// TODO(@author, YYYY-MM-DD): description`** — bare TODO rots.
+- **`// TODO(ISSUE-123): description`** — a bare TODO rots.
 - **No commented-out code in committed files.**
 
 ## Tooling — TypeScript / ESLint / Prettier
@@ -451,7 +454,7 @@ Why, not what. One sentence per `//`.
 - **Prettier** (or biome) for formatting; `eslint-config-prettier` disables ESLint's stylistic rules so they don't fight.
 - **npm/pnpm audit, snyk, or `osv-scanner`** in CI.
 
-`scripts/lint.sh` covers TS: `tsc --noEmit` + `eslint --max-warnings 0` + `prettier --check`.
+Prefer the repository's own `package.json` scripts. `scripts/lint.sh` is a fallback that runs whichever of `tsc`, `eslint` and `prettier` are installed in the project.
 
 ## Browser / React additions
 

@@ -1,170 +1,91 @@
 #!/usr/bin/env bash
 #
-# test.sh — run tests with coverage for Python and/or Go in the current project.
+# test.sh: fallback test run for Python, Go and TypeScript/JavaScript.
+# Prefer the repository's own commands when it has them.
 #
-# Detection: presence of pyproject.toml or setup.cfg triggers the Python path;
-# presence of go.mod triggers the Go path. Both can run in the same project.
+# Usage: test.sh [--coverage-floor N] [PATH]
+#   --coverage-floor N   fail if Python or Go coverage is below N percent (default: report only)
+#   PATH                 project directory (default: current directory)
 #
-# Tools assumed installed:
-#   Python: pytest, pytest-cov
-#   Go:     go (race detector requires CGO, which is on by default)
-#
-# Behavior: prints a coverage summary at the end. Exits non-zero if any test
-# fails or if coverage falls below the configured floor.
+# Exit: 0 all suites passed, 1 a suite failed, 2 bad usage, 3 no tests could be run.
 
-set -euo pipefail
+set -uo pipefail
 
-# ----- configuration -----
-
-readonly SCRIPT_NAME="$(basename "$0")"
-readonly PROJECT_ROOT="$(pwd)"
-
-# Coverage floor: tests fail if combined coverage drops below this percentage.
-# Set to 0 to disable. Tune per project; 80 is a reasonable starting point for
-# new code, lower for legacy code being incrementally tested.
-COVERAGE_FLOOR_PERCENT=80
-
-PYTHON_SOURCE_DIR="src"
-PYTHON_TEST_DIR="tests"
-
-# ----- argument parsing -----
-
-print_usage() {
-    cat <<EOF
-Usage: $SCRIPT_NAME [--coverage-floor N] [--python-src DIR] [--python-tests DIR]
-
-Options:
-    --coverage-floor N      Fail if coverage is below N percent (default: 80, 0 disables).
-    --python-src DIR        Override the Python source directory (default: src).
-    --python-tests DIR      Override the Python test directory (default: tests).
-    -h, --help              Print this message and exit.
-EOF
-}
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --coverage-floor)
-            COVERAGE_FLOOR_PERCENT="$2"
-            shift 2
-            ;;
-        --python-src)
-            PYTHON_SOURCE_DIR="$2"
-            shift 2
-            ;;
-        --python-tests)
-            PYTHON_TEST_DIR="$2"
-            shift 2
-            ;;
-        -h|--help)
-            print_usage
-            exit 0
-            ;;
-        *)
-            echo "$SCRIPT_NAME: unknown argument: $1" >&2
-            print_usage >&2
-            exit 2
-            ;;
-    esac
+FLOOR=0
+PROJECT="."
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --coverage-floor)
+      [ $# -ge 2 ] || { echo "test: --coverage-floor needs a number" >&2; exit 2; }
+      FLOOR="$2"; shift ;;
+    -h|--help) sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "test: unknown option: $1" >&2; exit 2 ;;
+    *) PROJECT="$1" ;;
+  esac
+  shift
 done
+case "$FLOOR" in ''|*[!0-9]*) echo "test: coverage floor must be a whole number" >&2; exit 2 ;; esac
+cd "$PROJECT" 2>/dev/null || { echo "test: no such directory: $PROJECT" >&2; exit 2; }
 
-# ----- helpers -----
+PASSED=""; FAILED=""; NOT_RUN=""
+PROFILE=""
+cleanup() { [ -n "$PROFILE" ] && rm -f "$PROFILE"; }
+trap cleanup EXIT
 
-log_step() {
-    printf "\n\033[1m==> %s\033[0m\n" "$1"
-}
+have() { command -v "$1" >/dev/null 2>&1; }
+record() { if [ "$2" -eq 0 ]; then PASSED="$PASSED $1"; else FAILED="$FAILED $1"; fi; }
 
-require_tool() {
-    local tool="$1"
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "$SCRIPT_NAME: required tool not found: $tool" >&2
-        exit 3
+if [ -f pyproject.toml ] || [ -f setup.cfg ] || [ -f setup.py ] || [ -f requirements.txt ]; then
+  if have pytest; then
+    printf '\n==> pytest\n'
+    if pytest --help 2>/dev/null | grep -q -- '--cov-branch'; then
+      pytest --cov=. --cov-branch --cov-report=term-missing --cov-fail-under="$FLOOR"
+    else
+      [ "$FLOOR" -gt 0 ] && { echo "test: pytest-cov is required for --coverage-floor" >&2; exit 2; }
+      pytest
     fi
-}
+    code=$?
+    # 5 means that no tests were collected. That is not a pass.
+    if [ "$code" -eq 5 ]; then NOT_RUN="$NOT_RUN pytest(no-tests-found)"; else record pytest "$code"; fi
+  else NOT_RUN="$NOT_RUN pytest"; fi
+fi
 
-# ----- Python test path -----
-
-run_python_tests() {
-    require_tool pytest
-
-    log_step "Python: pytest with branch coverage"
-
-    # --cov-branch: branch coverage (catches untested if-branches that line
-    # coverage misses). --cov-report=term-missing: prints uncovered lines.
-    # --cov-fail-under: fails the run if total coverage is below the floor.
-    pytest \
-        --cov="$PYTHON_SOURCE_DIR" \
-        --cov-branch \
-        --cov-report=term-missing \
-        --cov-fail-under="$COVERAGE_FLOOR_PERCENT" \
-        "$PYTHON_TEST_DIR"
-}
-
-# ----- Go test path -----
-
-run_go_tests() {
-    require_tool go
-
-    log_step "Go: go test with race detector and coverage"
-
-    local coverage_file
-    coverage_file="$(mktemp)"
-    # Ensure the temp file is cleaned up regardless of how the function exits.
-    trap 'rm -f "$coverage_file"' EXIT
-
-    # -race: data race detector (cheap concurrency bug catcher).
-    # -covermode=atomic: race-safe coverage counters; required when -race is on.
-    # -coverprofile: write the coverage profile for the post-run summary.
-    go test \
-        -race \
-        -covermode=atomic \
-        -coverprofile="$coverage_file" \
-        ./...
-
-    log_step "Go: coverage summary"
-    go tool cover -func="$coverage_file" | tail -n 1
-
-    if [[ "$COVERAGE_FLOOR_PERCENT" -gt 0 ]]; then
-        # Extract the total coverage percentage and compare against the floor.
-        local total_percent
-        total_percent="$(
-            go tool cover -func="$coverage_file" \
-            | tail -n 1 \
-            | awk '{print $NF}' \
-            | tr -d '%'
-        )"
-        # Use awk for floating-point comparison (bash arithmetic is integer-only).
-        local below_floor
-        below_floor="$(awk -v t="$total_percent" -v f="$COVERAGE_FLOOR_PERCENT" \
-            'BEGIN { print (t < f) ? "1" : "0" }')"
-        if [[ "$below_floor" == "1" ]]; then
-            echo "$SCRIPT_NAME: Go coverage $total_percent% is below floor $COVERAGE_FLOOR_PERCENT%" >&2
-            exit 1
-        fi
+if [ -f go.mod ]; then
+  if have go; then
+    printf '\n==> go test -race\n'
+    PROFILE=$(mktemp)
+    go test -race -covermode=atomic -coverprofile="$PROFILE" ./...
+    code=$?
+    if [ "$code" -eq 0 ] && [ -s "$PROFILE" ]; then
+      total=$(go tool cover -func="$PROFILE" | awk 'END { sub(/%/, "", $NF); print $NF }')
+      echo "total coverage: ${total}%"
+      if awk -v t="$total" -v f="$FLOOR" 'BEGIN { exit !(t + 0 < f + 0) }'; then
+        echo "test: Go coverage ${total}% is below ${FLOOR}%" >&2
+        code=1
+      fi
     fi
-}
+    record go "$code"
+  else NOT_RUN="$NOT_RUN go"; fi
+fi
 
-# ----- main -----
+if [ -f package.json ]; then
+  if ! have node; then NOT_RUN="$NOT_RUN node"
+  elif node -e 'const s = require("./package.json").scripts || {}; process.exit(s.test && !/no test specified/.test(s.test) ? 0 : 1)'; then
+    manager=npm
+    [ -f pnpm-lock.yaml ] && manager=pnpm
+    [ -f yarn.lock ] && manager=yarn
+    { [ -f bun.lock ] || [ -f bun.lockb ]; } && manager=bun
+    if have "$manager"; then
+      printf '\n==> %s run test\n' "$manager"
+      CI=1 "$manager" run test   # CI=1 keeps common runners out of watch mode
+      record "$manager-test" $?
+    else NOT_RUN="$NOT_RUN $manager"; fi
+  else NOT_RUN="$NOT_RUN package.json(no-test-script)"; fi
+fi
 
-main() {
-    local ran_anything=false
-
-    if [[ -f "$PROJECT_ROOT/pyproject.toml" || -f "$PROJECT_ROOT/setup.cfg" ]]; then
-        run_python_tests
-        ran_anything=true
-    fi
-
-    if [[ -f "$PROJECT_ROOT/go.mod" ]]; then
-        run_go_tests
-        ran_anything=true
-    fi
-
-    if [[ "$ran_anything" == "false" ]]; then
-        echo "$SCRIPT_NAME: no pyproject.toml/setup.cfg or go.mod found in $PROJECT_ROOT" >&2
-        echo "  nothing to do; is this the project root?" >&2
-        exit 4
-    fi
-
-    log_step "tests complete"
-}
-
-main
+printf '\ntest: passed:%s\n' "${PASSED:- none}"
+[ -n "$FAILED" ] && printf 'test: FAILED:%s\n' "$FAILED"
+[ -n "$NOT_RUN" ] && printf 'test: NOT RUN:%s\n' "$NOT_RUN"
+[ -n "$FAILED" ] && exit 1
+if [ -z "$PASSED" ]; then echo "test: no tests were run in $(pwd)" >&2; exit 3; fi
+exit 0

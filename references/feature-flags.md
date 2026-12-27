@@ -10,7 +10,7 @@ Open when adding, removing, or auditing a feature flag — gradual rollout, kill
 | **Experiment** | A/B test; statistical comparison of two paths | Weeks–months; deleted after decision | Split per assignment |
 | **Ops** | Operator control: rate-limit knobs, timeouts, queue sizes — change without deploy | Long-lived; reviewed quarterly | Sensible production value |
 | **Permission** | Entitlement: feature available to paying tier, region, role | Permanent (becomes the entitlement model) | Off |
-| **Kill switch** | Disable a feature instantly when it misbehaves | Permanent for high-blast-radius features | On (feature enabled by default) |
+| **Kill switch** | Disable a feature instantly when it misbehaves | Permanent for high-blast-radius features | The known-good path (see below) |
 
 A flag without a type is debt by default. Force a type on creation.
 
@@ -21,7 +21,7 @@ A kill switch is the "stop digging" tool when a feature misbehaves. It must work
 Requirements:
 
 - **Evaluates instantly with no remote calls.** A kill switch that depends on the broken downstream is useless. Cache evaluations in-process; refresh in the background.
-- **Defaults to safe.** Fail-closed: if the flag service is down, the feature is *off*. Code branches: `if not flag.is_on("feature_x", default=False): use_safe_path()`.
+- **Defaults to the known-good path.** If the flag service is unreachable, use the last known value; if there is none, use the default compiled into the code. For a new feature that default is *off*. For a mature feature the known-good path is *on*, and turning it off because the flag service blinked would itself be the outage. Never let a security control default to disabled.
 - **Toggleable by on-call without a deploy.** A kill switch you must redeploy to flip is not a kill switch.
 - **Documented in the runbook.** "If error rate on /api/orders > 5%: flip `orders_v2_enabled` to off in <flag UI>."
 - **Tested.** A kill switch flipped for the first time during an incident is a coin flip.
@@ -66,7 +66,7 @@ Every targeting rule is logic the on-call must reason about during an incident. 
 Good shapes:
 
 - `if user_id in canary_list: on`
-- `if hash(user_id) % 100 < rollout_pct: on`
+- `if stable_hash(flag_key + user_id) % 100 < rollout_pct: on` — include the flag key, or the same users are first for every rollout. Use a hash that is stable across processes; Python's built-in `hash()` of a string is not.
 - `if tenant.plan == "enterprise" and feature.gated: on`
 
 Bad shapes:

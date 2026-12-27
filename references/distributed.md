@@ -1,6 +1,6 @@
 # Distributed systems
 
-Open when code crosses a process boundary: queue consumer, retry, multi-service workflow, distributed lock, webhook, dual-write to DB+broker. Complements `resilience.md` (single-call timeouts/breakers/pools) — this is what to do when the call is part of a *workflow*.
+Open when a write crosses a process boundary: retries of remote writes, dual writes to a database and a broker, distributed locks, cross-service ordering, webhooks. Single-call protection is in `resilience.md`, consumer mechanics in `queues.md`, and multi-step processes in `workflows.md`.
 
 ## Core principles
 
@@ -11,7 +11,7 @@ Open when code crosses a process boundary: queue consumer, retry, multi-service 
 5. **Clocks lie.** Cross-node wall-clock comparisons are wrong for correctness. Use logical clocks, version columns, monotonic counters, or single source of truth.
 6. **Order is not free.** Per-partition only. Cross-key ordering must be designed (single-flight per key, sequence numbers).
 7. **Partial failure is default.** Any RPC can succeed on the server and fail on return. Caller cannot distinguish "didn't happen" from "happened, unknown." Recovery path required.
-8. **Backpressure or die.** Producer > consumer + unbounded buffer = OOM. Bound it; pick a full-queue policy (drop / 429 / slow / DLQ).
+8. **Backpressure is mandatory.** Producer > consumer + unbounded buffer = OOM. Bound it; pick a full-queue policy (drop / 429 / slow / DLQ).
 9. **Compensations, not rollback.** Cross-service step can't `ROLLBACK`. Sagas need explicit compensating actions; compensations idempotent.
 10. **Read-after-write isn't free.** Replicas and caches lag. Pin to primary, version the read, or design caller to tolerate staleness.
 
@@ -26,11 +26,11 @@ Open when code crosses a process boundary: queue consumer, retry, multi-service 
 
 ## CDC over outbox — the dual-write fix
 
-Both solve atomicity between DB and broker. CDC is preferred when the DB supports it.
+Both solve atomicity between DB and broker. If you already operate a CDC platform, use it. If not, an outbox table with a small relay is usually less to run; adopting a streaming platform for one event type rarely pays off.
 
 **CDC (Change Data Capture).** A connector reads the DB's write-ahead log directly (Postgres logical replication, MySQL binlog, MongoDB change streams) and publishes to the broker. Debezium is the standard tool; Kafka Connect the standard host.
 
-- No outbox table. No relay code. No extra write per request. No table to garbage-collect.
+- No relay code, no extra write per request, no table to garbage-collect.
 - Reads the WAL — exactly what the DB *actually* committed; cannot diverge.
 - Lower latency than poll-based outbox; ms-range tail.
 - Schema evolution handled at the connector layer (Debezium SMTs for filtering, routing, transforming).
@@ -43,7 +43,19 @@ Both solve atomicity between DB and broker. CDC is preferred when the DB support
 **When outbox still wins:**
 - DB can't expose its log (SaaS DB, some serverless setups).
 - Event semantics diverge sharply from row state — multiple events per write, or events with no row backing.
-- Tiny scale where running Kafka Connect is overkill.
+- You do not already run a CDC platform.
+- You want to publish a designed event rather than expose your table layout to consumers.
+
+**Outbox pattern:** insert the event in the same transaction as the state change. A relay reads unpublished rows, publishes, then marks them. It can crash between publishing and marking, so consumers still deduplicate.
+
+```sql
+BEGIN;
+UPDATE orders SET status = 'paid' WHERE id = $1 AND status = 'pending';
+INSERT INTO outbox (id, aggregate_id, type, payload) VALUES ($2, $1, 'order.paid', $3);
+COMMIT;
+```
+
+Insert the event only if the update changed a row. Relay in order per aggregate, and delete or partition away published rows. Do not page through the outbox by "id greater than last seen": transactions commit out of id order, so rows would be skipped. Select on the unpublished flag instead.
 
 **CDC pattern:**
 
@@ -74,14 +86,22 @@ INSERT INTO inbox_processed (event_id, processed_at)
 COMMIT;
 ```
 
-TTL the inbox table beyond the broker's max redelivery window (7d safe).
+Keep inbox rows longer than the longest possible redelivery, including manual replay from a dead-letter queue. This protects only effects in the same database; for external effects, pass the event id to the provider as an idempotency key.
 
 ## Idempotency key sources — best to worst
 
 1. **Client-provided** (`Idempotency-Key` header, message `event_id`, webhook `delivery_id`). The producer knows when it's retrying.
 2. **Derived from canonical request content** (hash of normalized body, `(tenant_id, external_ref)`).
 3. **Server-generated at first sight, returned for follow-up.**
-4. **None** — every retry is a new request. Wrong everywhere accepted.
+4. **None** — every retry is a new request. Unsafe for any write.
+
+**Handling the key correctly:**
+
+- Scope it to the caller and operation, and store a hash of the request. Same key with a different body is an error, not a replay.
+- Claim the key with an atomic insert *before* the effect. Checking and then inserting is a race.
+- Define what a concurrent duplicate gets while the first is still running: usually a conflict response, or wait.
+- Store the response and return it on replay. Do not store transient failures as final results.
+- A claimed key whose owner crashed must be recoverable, through a lease or by asking the downstream what happened.
 
 Dedup window: max retry interval × safety factor. Webhooks → 7d. Queue redelivery → 7d. Synchronous → 24h.
 
@@ -94,7 +114,7 @@ Dedup window: max retry interval × safety factor. Webhooks → 7d. Queue redeli
 | RabbitMQ | Per-queue with `prefetch=1`; parallel consumers reorder |
 | SQS standard | None |
 | SQS FIFO | Per `MessageGroupId` |
-| Pub/Sub | Per `orderingKey` (must enable) |
+| Google Pub/Sub | Per ordering key (must be enabled) |
 
 Parallel consumers on the same key reorder. Retries reorder (A fails, B succeeds, A retried). For correctness ordering: single-flight per key (one in-flight per partition key), or sequence numbers checked at the sink.
 
@@ -105,10 +125,12 @@ The zombie-holder problem: lease expires during a GC pause; another acquirer tak
 ```
 Acquire lease → coordinator returns monotonic token T.
 Every protected write carries T.
-Storage: WHERE current_token < $T (else reject).
+Storage: accept when T >= highest token seen, and record T; otherwise reject.
+         ... SET ..., fence = $T WHERE id = $id AND fence <= $T
 ```
 
-- **Token must be monotonic across acquirers.** etcd revision, ZooKeeper zxid, Postgres sequence, Kubernetes lease `resourceVersion`. Random UUIDs don't work.
+- **The comparison is `<=`, not `<`.** The current holder writes more than once with the same token.
+- **Token must be monotonic across acquirers.** etcd revision, ZooKeeper zxid, a Postgres sequence read while holding the lock. Random UUIDs don't work, and Kubernetes `resourceVersion` is documented as opaque, so do not order by it.
 - **Storage enforces.** If storage can't check, the lock is for performance only, not correctness.
 - **Token propagates** through every hop in the call chain.
 
@@ -129,10 +151,10 @@ Rules:
 
 ## Anti-pattern fingerprints
 
-- `db.commit(); broker.publish()` — dual write. Use CDC. 🔴
+- `db.commit(); broker.publish()` — dual write. Use an outbox or CDC. 🔴
 - Retry loop on non-idempotent write — duplicate side effects. 🔴
 - `SELECT … FOR UPDATE` held across a network call — pool drains. 🔴 (concurrency, scale)
-- Redis `SETNX` lock with no fencing — zombie writer. 🔴
+- Redis `SETNX` lock with no fencing, protecting correctness — zombie writer. 🔴 (acceptable if it only avoids duplicate work)
 - `time.time()` / `Date.now()` cross-node comparison — clock skew. 🔴
 - Webhook handler: no signature, no replay window. 🔴 (security)
 - At-least-once consumer with side effects, no dedup table — N-fold side effects. 🔴

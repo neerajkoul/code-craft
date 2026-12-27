@@ -34,7 +34,6 @@ Default: every `import` and `from … import …` at the top of the module, sort
 - An inline `from datetime import timedelta` when the module's top-level already does `from datetime import datetime, timedelta, timezone` — pure redefinition; Ruff `F811` should flag it.
 
 **Why it matters**:
-- Inline imports run a `sys.modules` lookup on *every* call. Cached, so cheap — but not free, and it stacks at scale.
 - `grep '^from\|^import' file.py` no longer tells you the module's dependency surface. New readers grep, miss the inline lines, draw the wrong dep diagram.
 - The pattern spreads by copy-paste. A "harmless one-off" becomes the convention three months later.
 
@@ -159,7 +158,7 @@ ttl = max(remaining_seconds, _MIN_TTL_SECONDS)  # Slack rate-limits sub-second T
 
 - Full sentences; `.` if more than a clause.
 - **`# noqa: <RULE> — <reason>`** — bare `# noqa` is a smell. Same for `# type: ignore[<rule>] — <reason>` and `# nosec <RULE> — <reason>`. Rule code says *what was suppressed*; reason says *whether to undo it*.
-- **`# TODO(@author, YYYY-MM-DD): description`** — bare TODO rots; author + date forces accountability and lets grep audit aging.
+- **`# TODO(ISSUE-123): description`** — a bare TODO rots; link an issue, or use the repository's convention.
 - **No commented-out code in committed files.** Git remembers.
 
 ## Configuration — `pydantic-settings`
@@ -169,7 +168,7 @@ ttl = max(remaining_seconds, _MIN_TTL_SECONDS)  # Slack rate-limits sub-second T
 ```python
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="CLAW_", env_file=".env", extra="forbid", frozen=True,
+        env_prefix="APP_", env_file=".env", extra="forbid", frozen=True,
     )
     database_url: PostgresDsn          # required — fail boot if missing
     redis_url: RedisDsn
@@ -188,21 +187,21 @@ Discipline:
 
 - **One `Settings` class per process.** Sub-services inherit and add fields.
 - **`env_prefix` is mandatory** — otherwise a sibling tool's `DATABASE_URL` leaks in.
-- **`extra="forbid"`** — a `CLAW_DATABASE_URLL` typo silently falls back to default without it; with it, boot fails loudly.
+- **`extra="forbid"`** rejects unknown keys in the `.env` file. It does *not* catch a misspelled variable in the process environment. Leave settings that matter without a default, so that a typo such as `APP_DATABASE_URLL` fails as "missing".
 - **`SecretStr`** for anything that shouldn't appear in logs/tracebacks; `.get_secret_value()` only at the use site.
 - **`frozen=True`** — immutable post-boot.
 - **`@lru_cache` accessor** — env read once; tests call `get_settings.cache_clear()` in a fixture.
 - **`Field(gt=, ge=, le=)` bounds** — a boot-time validation error beats a 3am incident over a negative pool size from a CI env bug.
 - **Computed defaults** via `model_validator(mode="after")` ("if A unset, derive from B").
-- **No `os.environ.get(...)` outside `config.py`** — the positive form of the SKILL.md fingerprint.
+- **No `os.environ.get(...)` outside `config.py`**, so that settings are typed, validated and read once.
 - TOML/YAML/multi-source via `customise_sources` only when actually needed.
 
 ## Memory, arenas, and fragmentation
 
 Three load-bearing CPython facts:
 
-1. **Small objects (≤512 bytes) come from `pymalloc`** — slab allocator, 256 KiB arenas, pools of one size class per page. Large objects go to the system allocator.
-2. **An arena cannot be returned to the OS until *every* object in it is freed.** A worker that allocates one 100 MB peak batch holds the 100 MB resident even after `gc.collect()` — each arena has a survivor pinning it.
+1. **Small objects (≤512 bytes) come from `pymalloc`** — arenas (1 MiB on current 64-bit builds, 256 KiB before 3.10) split into pools of one size class. Large objects go to the system allocator.
+2. **An arena cannot be returned to the OS until *every* object in it is freed.** After a peak of many small objects, a few scattered survivors can keep most of that memory resident, even after `gc.collect()`.
 3. **No compaction.** Java/Go/.NET move objects to defragment; CPython cannot. Fragmentation only grows.
 
 ### Write-time tactics
@@ -213,17 +212,18 @@ Three load-bearing CPython facts:
 - **`bytes`/`bytearray` over `str` for binary payloads** — decode/re-encode round-trips double memory plus copy cost.
 - **`memoryview` over `buf[a:b]`** for windows — slicing copies; never slice-copy 100 MB to read 10 bytes.
 - **`io.BytesIO` reuse** — `buf.seek(0); buf.truncate(0)` recycles; throw-away-and-reallocate fragments.
-- **`weakref.WeakValueDictionary` / size-capped LRU / TTL** for caches keyed by user input — the alternative is an unbounded dict and an OOM.
-- **Closure discipline.** A closure captures its whole lexical scope; if it outlives the request, the request graph stays resident. Extract needed fields *before* the `await`.
+- **`@lru_cache` on a method** puts `self` in the key and keeps every instance alive until eviction. Use `cached_property`, or cache a module-level function. Always give it a `maxsize`.
+- **`weakref.WeakValueDictionary` / size-capped LRU, plus TTL if stale** for caches keyed by user input — the alternative is an unbounded dict and an OOM.
+- **Closure discipline.** A closure keeps every variable it references alive. A long-lived callback that mentions `request` pins the whole request graph. Extract the needed fields first. Stored exceptions do the same through their traceback.
 - **String building:** accumulate to a list + `"".join(...)`; `s += part` is O(n²).
 
 ### Runtime / deployment tactics
 
-- **Worker recycling — the single most effective pattern.** gunicorn `--max-requests`, uvicorn `--limit-max-requests`, Celery `worker_max_tasks_per_child`. One-time fork cost; resets every arena. **Don't fight fragmentation in code — recycle.**
+- **Worker recycling.** gunicorn `--max-requests`, uvicorn `--limit-max-requests`, Celery `worker_max_tasks_per_child`. One-time fork cost; resets every arena. It handles fragmentation, but it hides true leaks, so check for those first.
 - **`gc.freeze()` after startup** — marks the startup heap permanent so the generational GC stops scanning it. Call once after imports, before traffic.
-- **`gc.set_threshold(...)`** — defaults (700, 10, 10) are tuned for short scripts; long-lived high-churn workers often benefit from raising — with profiling evidence only.
+- **`gc.set_threshold(...)`** — defaults differ between versions. Raising them can help allocation-heavy workers; do it only with profiling evidence.
 - **`PYTHONMALLOC=malloc`** — swap pymalloc for the system allocator when pairing with a jemalloc/mimalloc `LD_PRELOAD`. Not a default; measure first.
-- **Avoid `__del__`** — finalizers create GC-unbreakable cycles. `weakref.finalize(obj, cleanup_fn)` instead.
+- **Avoid `__del__`** — when it runs is unpredictable, and errors inside it are ignored. Use a context manager, with `weakref.finalize` as a safety net.
 - **Profile, don't guess.** `tracemalloc` snapshots, `memray` flamegraphs, `resource.getrusage(...).ru_maxrss` for RSS over time. Arena non-release is invisible to `gc.get_objects()`; it shows in RSS.
 
 ### Pattern: bounded streaming pipeline
@@ -341,4 +341,4 @@ PEP 8 essentials: 4-space indent, no tabs. `snake_case` functions/vars/modules, 
 
 Other tools: **mypy `--strict`** (bend with `# type: ignore[<rule>]` + reason only when the type system genuinely can't express it); **pip-audit** or **safety** in CI; bandit ships inside Ruff via `S`.
 
-`scripts/lint.sh` runs ruff format, ruff check, mypy in sequence; non-zero on any failure.
+Prefer the repository's own commands. `scripts/lint.sh` is a fallback that runs ruff and mypy.
